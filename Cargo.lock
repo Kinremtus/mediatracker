@@ -1798,6 +1798,7 @@ dependencies = [
  "envy",
  "hex",
  "libc",
+ "mediatracker-api-types",
  "metrics",
  "metrics-exporter-prometheus",
  "metrics-process",
@@ -1819,6 +1820,14 @@ dependencies = [
  "unicode-normalization",
  "url",
  "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "mediatracker-api-types"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "uuid",
 ]
 

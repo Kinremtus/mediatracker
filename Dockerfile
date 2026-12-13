@@ -7,9 +7,14 @@ WORKDIR /app
 # The recipe is invalidated only when deps change, not when source code changes
 FROM chef AS planner
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && echo "fn main() {}" > src/main.rs
+# Every workspace member needs a manifest *and* at least one source file, or
+# `cargo metadata` fails with "no targets specified in the manifest".
+COPY crates/api-types/Cargo.toml crates/api-types/
+RUN mkdir -p src crates/api-types/src && \
+    echo "fn main() {}" > src/main.rs && \
+    touch crates/api-types/src/lib.rs
 RUN cargo chef prepare --recipe-path recipe.json
-RUN rm -rf src
+RUN rm -rf src crates
 
 # Builder stage: cooks deps from recipe (cached in Docker layer until deps change),
 # then builds the real app on top
