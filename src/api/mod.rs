@@ -8,6 +8,7 @@
 pub mod account;
 pub mod auth;
 pub mod bootstrap;
+pub mod calendar;
 pub mod chapters;
 mod dto;
 pub mod episodes;
@@ -15,6 +16,8 @@ mod error;
 pub mod media_card;
 pub(crate) mod rate_limit;
 pub mod search;
+pub mod settings;
+pub mod stats;
 pub mod tracking;
 
 pub(crate) use error::not_found;

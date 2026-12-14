@@ -23,6 +23,17 @@ pub struct AuthService {
     db: PgPool,
 }
 
+/// Profile fields the settings screen edits. `password_hash` is never part of
+/// it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct UserProfile {
+    pub username: String,
+    pub email: String,
+    pub default_search_type: Option<String>,
+    pub telegram_chat_id: Option<String>,
+    pub telegram_notifications_enabled: bool,
+}
+
 impl AuthService {
     pub fn new(db: PgPool) -> Self {
         Self { db }
@@ -200,6 +211,118 @@ impl AuthService {
             .execute(&self.db)
             .await?;
         Ok(result.rows_affected())
+    }
+
+    /// Profile fields the settings screen edits. `password_hash` is never part
+    /// of it.
+    pub async fn get_profile(&self, user_id: Uuid) -> Result<Option<UserProfile>, anyhow::Error> {
+        let row = sqlx::query_as::<_, UserProfile>(
+            "SELECT username, email, default_search_type, telegram_chat_id, \
+                    telegram_notifications_enabled \
+             FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(row)
+    }
+
+    /// Update the three editable profile columns. A unique-constraint hit is
+    /// returned as the raw `sqlx::Error` so the caller can name the field.
+    pub async fn update_profile(
+        &self,
+        user_id: Uuid,
+        username: &str,
+        email: &str,
+        default_search_type: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE users SET username = $1, email = $2, default_search_type = $3, \
+                    updated_at = NOW() WHERE id = $4",
+        )
+        .bind(username)
+        .bind(email)
+        .bind(default_search_type)
+        .bind(user_id)
+        .execute(&self.db)
+        .await?;
+        Ok(())
+    }
+
+    /// Verify a user's current password without creating a session.
+    pub async fn verify_password(
+        &self,
+        user_id: Uuid,
+        password: &str,
+    ) -> Result<bool, anyhow::Error> {
+        let hash: Option<String> =
+            sqlx::query_scalar("SELECT password_hash FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.db)
+                .await?;
+        let Some(hash) = hash else {
+            return Ok(false);
+        };
+        let password = password.to_string();
+        let valid = tokio::task::spawn_blocking(move || {
+            let parsed = PasswordHash::new(&hash)
+                .map_err(|e| anyhow::anyhow!("Failed to parse password hash: {}", e))?;
+            Ok::<bool, anyhow::Error>(
+                Argon2::default()
+                    .verify_password(password.as_bytes(), &parsed)
+                    .is_ok(),
+            )
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Password verify task failed: {}", e))??;
+        Ok(valid)
+    }
+
+    /// Hash and store a new password (caller has already checked the current
+    /// one and the length policy).
+    pub async fn set_password(
+        &self,
+        user_id: Uuid,
+        new_password: &str,
+    ) -> Result<(), anyhow::Error> {
+        let password = new_password.to_string();
+        let password_hash = tokio::task::spawn_blocking(move || {
+            let salt = SaltString::generate(&mut OsRng);
+            Argon2::default()
+                .hash_password(password.as_bytes(), &salt)
+                .map(|hash| hash.to_string())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Password hashing task failed: {}", e))?
+        .map_err(|e| anyhow::anyhow!("Failed to hash password: {}", e))?;
+
+        sqlx::query("UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2")
+            .bind(password_hash)
+            .bind(user_id)
+            .execute(&self.db)
+            .await?;
+        Ok(())
+    }
+
+    /// Save the Telegram chat id; notifications are enabled exactly when a
+    /// non-empty id is set (same rule as the settings form). An empty id is
+    /// stored as NULL.
+    pub async fn set_telegram_chat_id(
+        &self,
+        user_id: Uuid,
+        chat_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        let value = (!chat_id.is_empty()).then_some(chat_id);
+        sqlx::query(
+            "UPDATE users SET telegram_chat_id = $1, \
+                    telegram_notifications_enabled = ($1 IS NOT NULL), \
+                    updated_at = NOW() WHERE id = $2",
+        )
+        .bind(value)
+        .bind(user_id)
+        .execute(&self.db)
+        .await?;
+        Ok(())
     }
 }
 

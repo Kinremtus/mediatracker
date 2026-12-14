@@ -245,6 +245,14 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
         .route("/bootstrap", get(api::bootstrap::bootstrap))
         .route("/auth/logout", post(api::auth::logout))
         .route("/me", get(api::account::me))
+        .route("/calendar", get(api::calendar::calendar))
+        .route("/stats", get(api::stats::stats))
+        .route(
+            "/settings",
+            get(api::settings::get).patch(api::settings::patch),
+        )
+        .route("/settings/password", post(api::settings::change_password))
+        .route("/settings/telegram", post(api::settings::set_telegram))
         .route(
             "/tracking",
             get(api::tracking::list).post(api::tracking::create),

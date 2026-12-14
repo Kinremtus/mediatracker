@@ -8,7 +8,9 @@
 трекинга (`GET/POST/PATCH/DELETE /tracking`), поиск (`GET /search`),
 медиа-карточка (`GET /media/{provider}/{external_id}`) и её контент:
 эпизоды (`episodes`, `episodes/{n}/watched`) и главы (`chapters`,
-`chapters/{n}/read`).
+`chapters/{n}/read`), календарь (`GET /calendar`), статистика (`GET /stats`),
+настройки (`GET/PATCH /settings`, `POST /settings/password`, `POST
+/settings/telegram`).
 
 Реализация: `src/lib.rs` (`build_router`), `src/api/`, `crates/api-types/`.
 Тесты: `tests/api_phase0.rs`.
@@ -417,12 +419,112 @@ GET. Если ни строки, ни каталога нет — `404`.
 
 - `422` с `fields.number` — не целое; `404` — главы нет; `401`.
 
+## `GET /api/v1/calendar?year=&month=&family=`
+
+Календарь релизов на месяц. `year`/`month` по умолчанию — текущие (UTC);
+`month` — `1..=12`, `year` — `1970..=2100`, `family` — известный ключ
+семейства жанров (`anime`, `movie`, …) или пусто = «все». Нарушение — `422`
+с `fields`.
+
+```json
+{
+  "year": 2026,
+  "month": 12,
+  "family": "anime",
+  "tabs": [{"key": "anime", "label": "Аниме", "count": 12, "active": true}],
+  "weeks": [
+    {"label": "1 — 7 декабря", "events": [
+      {"provider": "shikimori", "external_id": "20", "media_type": "anime",
+       "title": "Naruto", "poster_url": "/src-image/…", "date": "2026-12-02",
+       "kind": "episode", "season_number": 1, "episode_number": 5,
+       "label": "S1 E5", "family": "anime", "is_past": true}
+    ]}
+  ],
+  "year_section": [],
+  "year_section_title": "",
+  "is_empty": false
+}
+```
+
+- `kind`: `episode` или `premiere`; у премьеры `season_number`/`episode_number`
+  — `null`, `date` — дата премьеры или `null` (секция «в течение года»).
+- Первый запрос может обновлять фид (Shikimori) — как HTML-страница; ошибка
+  обновления не валит запрос, календарь отдаётся из того, что есть.
+- Ошибки: `401`; `422` с `fields`; `400 invalid_query`.
+
+## `GET /api/v1/stats`
+
+```json
+{
+  "overview": {
+    "total_titles": 24, "completed_count": 12, "completion_rate": 0.5,
+    "top_category": "anime",
+    "status_counts": [{"status": "completed", "count": 12, "percentage": 50}]
+  },
+  "activity": [{"date": "2026-12-13", "count": 4}],
+  "activity_total": 120,
+  "activity_year": 2026,
+  "progress": [
+    {"id": "…", "title": "Naruto", "progress": 3, "episodes": 220,
+     "status": "in_progress", "percentage": 1}
+  ]
+}
+```
+
+- `activity` — только дни хотя бы с одним действием, по возрастанию даты (без
+  дозаполнения пропусков и без HTML heat-map).
+- `percentage` в `status_counts` — доля от `total_titles` (целые проценты).
+- Ошибки: `401`.
+
+## `GET /api/v1/settings`
+
+```json
+{"username": "alice", "email": "alice@example.com",
+ "default_search_type": "movie", "telegram_chat_id": null,
+ "telegram_notifications_enabled": false}
+```
+
+- `default_search_type` **отсутствует**, если не выбран.
+
+## `PATCH /api/v1/settings`
+
+Тело: `{"username"?, "email"?, "default_search_type"?}`. Любое поле можно
+опустить; `"default_search_type": ""` сбрасывает выбор.
+
+- `username` — непустой, ≤ 50 символов; `email` — непустой, содержит `@`,
+  ≤ 255 символов; `default_search_type` — ключ из 14 или `""`.
+- `200` + актуальный профиль. `422` с `fields`: пустые значения, неизвестный
+  тип; занятое имя/почта — конфликт уникальности, ошибка вешается на поле
+  (`username` или `email`).
+- Ошибки: `400 invalid_json`, `401`.
+
+## `POST /api/v1/settings/password`
+
+Тело: `{"current_password": "…", "new_password": "…"}`.
+
+- `new_password` — не короче 6 символов; `current_password` проверяется по хешу.
+- `204` без тела: хеш обновлён, все **другие** сессии пользователя удалены,
+  текущая cookie продолжает работать.
+- Неверный текущий пароль — `422 fields.current_password` (не `401`: клиент
+  трактует 401 как истёкшую сессию и разлогинил бы пользователя). Короткий
+  новый — `422 fields.new_password`.
+- Ошибки: `400 invalid_json`, `401`.
+
+## `POST /api/v1/settings/telegram`
+
+Тело: `{"chat_id": "123456"}` (`-100777` для групп, `""` — выключить).
+
+- `200` + профиль; `telegram_notifications_enabled` включается ровно при
+  непустом id, `chat_id: ""` сохраняет `null` и выключает уведомления.
+- `422 fields.chat_id` — не число и не пусто.
+- Ошибки: `400 invalid_json`, `401`.
+
 ## Чего пока нет
 
-Сезоны TMDB (`seasons`), календарь, статистика, настройки, админка, job'ы.
-CSRF-токена нет (`SameSite=Lax` + только GET/login/logout/tracking).
-Сессия фиксированная, 30 дней, без продления. Rate limit считается в памяти
-процесса, то есть умножается на число реплик.
+Сезоны TMDB (`seasons`), админка, job'ы, хостинг SPA-бандла. CSRF-токена нет
+(`SameSite=Lax` + только GET/login/logout/tracking). Сессия фиксированная,
+30 дней, без продления. Rate limit считается в памяти процесса, то есть
+умножается на число реплик.
 
 Эндпоинты, которые появятся дальше, описаны в
 `docs/research/ui-migration/BACKEND-CONTRACT.md` §9.2; их форма там —

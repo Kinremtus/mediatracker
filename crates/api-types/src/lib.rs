@@ -444,3 +444,139 @@ pub struct ChapterToggleResponse {
     /// tracked.
     pub progress: Option<i32>,
 }
+
+/// One release event of the calendar feed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalendarEventDto {
+    pub provider: String,
+    pub external_id: String,
+    pub media_type: String,
+    pub title: String,
+    pub poster_url: Option<String>,
+    /// `None` for year-section entries ("whenever in {year}").
+    pub date: Option<chrono::NaiveDate>,
+    /// `episode` or `premiere`.
+    pub kind: String,
+    pub season_number: Option<i32>,
+    pub episode_number: Option<i32>,
+    /// `S2 E5`, `E12` or `Премьера`.
+    pub label: String,
+    /// Family key (`anime`, `movie`, ...); empty string when unfiltered metadata.
+    pub family: String,
+    pub is_past: bool,
+}
+
+/// One ISO week of the month with its events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalendarWeekDto {
+    pub label: String,
+    pub events: Vec<CalendarEventDto>,
+}
+
+/// A family filter tab with its whole-month count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarTabDto {
+    pub key: String,
+    pub label: String,
+    pub count: usize,
+    pub active: bool,
+}
+
+/// `GET /api/v1/calendar?year=&month=&family=` body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalendarResponse {
+    pub year: i32,
+    pub month: u32,
+    /// The requested family key; empty string = all families.
+    pub family: String,
+    pub tabs: Vec<CalendarTabDto>,
+    pub weeks: Vec<CalendarWeekDto>,
+    pub year_section: Vec<CalendarEventDto>,
+    pub year_section_title: String,
+    pub is_empty: bool,
+}
+
+/// One status slice of the overview.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusCountDto {
+    pub status: String,
+    pub count: i32,
+    pub percentage: i32,
+}
+
+/// Tracking overview block of `GET /api/v1/stats`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatsOverviewDto {
+    pub total_titles: i32,
+    pub completed_count: i32,
+    pub completion_rate: f64,
+    pub top_category: Option<String>,
+    pub status_counts: Vec<StatusCountDto>,
+}
+
+/// Raw activity day (no HTML, no gaps filled).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityDayDto {
+    pub date: chrono::NaiveDate,
+    pub count: i32,
+}
+
+/// Progress of one tracked title.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TitleProgressDto {
+    pub id: Uuid,
+    pub title: String,
+    pub progress: i32,
+    pub episodes: Option<i32>,
+    pub status: String,
+    pub percentage: i32,
+}
+
+/// `GET /api/v1/stats` body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatsResponse {
+    pub overview: StatsOverviewDto,
+    /// Days that have at least one logged action, ascending by date.
+    pub activity: Vec<ActivityDayDto>,
+    pub activity_total: i32,
+    pub activity_year: i32,
+    pub progress: Vec<TitleProgressDto>,
+}
+
+/// `GET /api/v1/settings` and `PATCH` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsResponse {
+    pub username: String,
+    pub email: String,
+    /// Absent when the user has never picked a header search type.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_search_type: Option<String>,
+    pub telegram_chat_id: Option<String>,
+    pub telegram_notifications_enabled: bool,
+}
+
+/// `PATCH /api/v1/settings` body. Every field is optional; `default_search_type:
+/// ""` clears the selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsPatch {
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub default_search_type: Option<String>,
+}
+
+/// `POST /api/v1/settings/password` body.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordChangeRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+/// `POST /api/v1/settings/telegram` body. `chat_id: ""` disables notifications.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramSettingsRequest {
+    #[serde(default)]
+    pub chat_id: String,
+}

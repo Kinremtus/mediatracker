@@ -22,9 +22,9 @@ use mediatracker::models::user::CreateUser;
 use mediatracker::services::auth::hash_token;
 use mediatracker::{RouterLimiters, build_router};
 use mediatracker_api_types::{
-    ApiErrorResponse, BootstrapResponse, ChapterToggleResponse, ChaptersResponse,
-    EpisodeToggleResponse, EpisodesResponse, LoginRequest, TrackingItemDto, TrackingListResponse,
-    UserResponse, codes,
+    ApiErrorResponse, BootstrapResponse, CalendarResponse, ChapterToggleResponse, ChaptersResponse,
+    EpisodeToggleResponse, EpisodesResponse, LoginRequest, SettingsResponse, StatsResponse,
+    TrackingItemDto, TrackingListResponse, UserResponse, codes,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -1847,4 +1847,453 @@ async fn episodes_list_and_watched_toggle_sync_progress() {
     )
     .await;
     assert_eq!(no_catalog.status, StatusCode::NOT_FOUND);
+}
+
+// ---------------------------------------------------------------------------
+// Calendar, stats, settings.
+// ---------------------------------------------------------------------------
+
+async fn seed_release_schedule(ctx: &common::TestContext) {
+    sqlx::query(
+        "INSERT INTO release_schedule (provider, external_id, episode_number, air_date, title) \
+         VALUES ('shikimori', 'api-calendar-test', 1, NOW(), 'Test Anime')",
+    )
+    .execute(&ctx.pool)
+    .await
+    .expect("seed a fresh release schedule row");
+}
+
+#[tokio::test]
+async fn calendar_requires_a_session_and_validates_parameters() {
+    let ctx = common::TestContext::new().await;
+    let app = router(&ctx);
+
+    let anonymous = send(&app, get("/api/v1/calendar")).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let user_id = seed_user(&ctx, "calendar-validate").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let bad_month = send(
+        &app,
+        get_with_cookie("/api/v1/calendar?year=2026&month=13", TOKEN),
+    )
+    .await;
+    assert_eq!(bad_month.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_month
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("month"))
+    );
+
+    let bad_year = send(&app, get_with_cookie("/api/v1/calendar?year=1800", TOKEN)).await;
+    assert_eq!(bad_year.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_year
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("year"))
+    );
+
+    let bad_family = send(&app, get_with_cookie("/api/v1/calendar?family=nope", TOKEN)).await;
+    assert_eq!(bad_family.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_family
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("family"))
+    );
+}
+
+#[tokio::test]
+async fn calendar_returns_a_month_from_the_schedule() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "calendar-month").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    seed_release_schedule(&ctx).await;
+
+    let reply = send(
+        &router(&ctx),
+        get_with_cookie("/api/v1/calendar?year=2026&month=12&family=anime", TOKEN),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.content_type(), "application/json");
+    let body: CalendarResponse = reply.json();
+    assert_eq!(body.year, 2026);
+    assert_eq!(body.month, 12);
+    assert_eq!(body.family, "anime");
+    assert!(body.tabs.iter().any(|tab| tab.key == "anime" && tab.active));
+    // The month may be empty in the test database, but the envelope is whole.
+    assert!(body.weeks.iter().all(|week| !week.label.is_empty()));
+}
+
+#[tokio::test]
+async fn stats_returns_overview_activity_and_progress() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "stats-user").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let anime = seed_media(
+        &ctx,
+        "manual",
+        "stats-anime",
+        "anime",
+        "Stats Anime",
+        Some(12),
+    )
+    .await;
+    let entry_id = seed_entry(&ctx, user_id, anime, "in_progress", 3).await;
+    sqlx::query("INSERT INTO activity_log (user_id, action, media_id) VALUES ($1, 'updated', $2)")
+        .bind(user_id)
+        .bind(anime)
+        .execute(&ctx.pool)
+        .await
+        .expect("seed an activity row");
+
+    let reply = send(&router(&ctx), get_with_cookie("/api/v1/stats", TOKEN)).await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.content_type(), "application/json");
+    let body: StatsResponse = reply.json();
+    assert_eq!(body.overview.total_titles, 1);
+    let slice = body
+        .overview
+        .status_counts
+        .iter()
+        .find(|slice| slice.status == "in_progress")
+        .expect("in_progress slice");
+    assert_eq!(slice.count, 1);
+    assert_eq!(slice.percentage, 100);
+    assert!(!body.activity.is_empty(), "the logged action must be a day");
+    assert!(body.activity.iter().any(|day| day.count >= 1));
+    assert!(body.activity_total >= 1);
+    let progress = body
+        .progress
+        .iter()
+        .find(|item| item.id == entry_id)
+        .expect("the tracked title is in progress");
+    assert_eq!(progress.title, "Stats Anime");
+    assert_eq!(progress.progress, 3);
+}
+
+#[tokio::test]
+async fn settings_get_and_patch_profile() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "settings-user").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    let initial = send(&app, get_with_cookie("/api/v1/settings", TOKEN)).await;
+    assert_eq!(initial.status, StatusCode::OK);
+    let body: SettingsResponse = initial.json();
+    assert_eq!(body.username, "settings-user");
+    assert_eq!(body.email, "settings-user@example.com");
+    assert_eq!(body.default_search_type, None);
+    assert!(!body.telegram_notifications_enabled);
+
+    let set_type = send(
+        &app,
+        with_cookie(
+            patch_json(
+                "/api/v1/settings",
+                &serde_json::json!({"default_search_type": "movie"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(set_type.status, StatusCode::OK);
+    assert_eq!(
+        set_type.json::<SettingsResponse>().default_search_type,
+        Some("movie".to_string())
+    );
+
+    let renamed = send(
+        &app,
+        with_cookie(
+            patch_json(
+                "/api/v1/settings",
+                &serde_json::json!({"username": "renamed-user"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK);
+    let body: SettingsResponse = renamed.json();
+    assert_eq!(body.username, "renamed-user");
+    assert_eq!(body.default_search_type, Some("movie".to_string()));
+
+    let cleared = send(
+        &app,
+        with_cookie(
+            patch_json(
+                "/api/v1/settings",
+                &serde_json::json!({"default_search_type": ""}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert_eq!(cleared.json::<SettingsResponse>().default_search_type, None);
+
+    let bad_type = send(
+        &app,
+        with_cookie(
+            patch_json(
+                "/api/v1/settings",
+                &serde_json::json!({"default_search_type": "film"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bad_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_type
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("default_search_type"))
+    );
+
+    let blank_name = send(
+        &app,
+        with_cookie(
+            patch_json("/api/v1/settings", &serde_json::json!({"username": "  "})),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(blank_name.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        blank_name
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("username"))
+    );
+
+    let bad_email = send(
+        &app,
+        with_cookie(
+            patch_json("/api/v1/settings", &serde_json::json!({"email": "no-at"})),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bad_email.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_email
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("email"))
+    );
+
+    // A unique-constraint hit is named on the field.
+    let other_id = seed_user(&ctx, "taken-name").await;
+    let _ = other_id;
+    let taken = send(
+        &app,
+        with_cookie(
+            patch_json(
+                "/api/v1/settings",
+                &serde_json::json!({"username": "taken-name"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        taken
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("username"))
+    );
+}
+
+#[tokio::test]
+async fn settings_password_change_rotates_hash_and_keeps_the_current_session() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "password-user").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    let wrong_current = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/settings/password",
+                &serde_json::json!({
+                    "current_password": "definitely-wrong",
+                    "new_password": "new-password-123"
+                }),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(wrong_current.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        wrong_current
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("current_password"))
+    );
+
+    let too_short = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/settings/password",
+                &serde_json::json!({
+                    "current_password": PASSWORD,
+                    "new_password": "123"
+                }),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(too_short.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        too_short
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("new_password"))
+    );
+
+    let changed = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/settings/password",
+                &serde_json::json!({
+                    "current_password": PASSWORD,
+                    "new_password": "new-password-123"
+                }),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::NO_CONTENT);
+
+    // The current session still works...
+    let me = send(&app, get_with_cookie("/api/v1/me", TOKEN)).await;
+    assert_eq!(me.status, StatusCode::OK);
+
+    // ...the old password no longer logs in, the new one does.
+    let old_login = send(
+        &app,
+        post_json(
+            "/api/v1/auth/login",
+            &LoginRequest {
+                username: "password-user".to_string(),
+                password: PASSWORD.to_string(),
+            },
+        ),
+    )
+    .await;
+    assert_eq!(old_login.status, StatusCode::UNAUTHORIZED);
+
+    let new_login = send(
+        &app,
+        post_json(
+            "/api/v1/auth/login",
+            &LoginRequest {
+                username: "password-user".to_string(),
+                password: "new-password-123".to_string(),
+            },
+        ),
+    )
+    .await;
+    assert_eq!(new_login.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn settings_telegram_chat_id_saves_validates_and_clears() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "telegram-user").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    let saved = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/settings/telegram",
+                &serde_json::json!({"chat_id": "123456"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK);
+    let body: SettingsResponse = saved.json();
+    assert_eq!(body.telegram_chat_id.as_deref(), Some("123456"));
+    assert!(body.telegram_notifications_enabled);
+
+    let group = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/settings/telegram",
+                &serde_json::json!({"chat_id": "-100777"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(group.status, StatusCode::OK);
+    assert_eq!(
+        group.json::<SettingsResponse>().telegram_chat_id.as_deref(),
+        Some("-100777")
+    );
+
+    let junk = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/settings/telegram",
+                &serde_json::json!({"chat_id": "not-a-number"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(junk.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        junk.error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("chat_id"))
+    );
+
+    let cleared = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/settings/telegram",
+                &serde_json::json!({"chat_id": ""}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    let body: SettingsResponse = cleared.json();
+    assert_eq!(body.telegram_chat_id, None);
+    assert!(!body.telegram_notifications_enabled);
 }
