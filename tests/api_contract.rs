@@ -17,6 +17,7 @@ mod common;
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode, header};
+use mediatracker::models::media_item::CreateMediaItem;
 use mediatracker::models::user::CreateUser;
 use mediatracker::services::auth::hash_token;
 use mediatracker::{RouterLimiters, build_router};
@@ -1147,4 +1148,324 @@ async fn bootstrap_counts_include_paused() {
     assert_eq!(body.counts.in_progress, 1);
     assert_eq!(body.counts.paused, 1, "paused must reach the client");
     assert_eq!(body.counts.completed, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Search and media card.
+// ---------------------------------------------------------------------------
+
+fn catalog_item(
+    provider: &str,
+    external_id: &str,
+    media_type: &str,
+    title: &str,
+) -> CreateMediaItem {
+    CreateMediaItem {
+        provider: provider.to_string(),
+        external_id: external_id.to_string(),
+        media_type: media_type.to_string(),
+        title: title.to_string(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn search_requires_a_session() {
+    let ctx = common::TestContext::new().await;
+
+    let reply = send(&router(&ctx), get("/api/v1/search?q=naruto&type=anime")).await;
+
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    reply.assert_no_redirect();
+    assert_eq!(reply.error().error.code, codes::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn search_validates_query_and_type() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "search-validate").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    let no_type = send(&app, get_with_cookie("/api/v1/search?q=naruto", TOKEN)).await;
+    assert_eq!(no_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        no_type
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("type"))
+    );
+
+    let no_query = send(&app, get_with_cookie("/api/v1/search?type=anime", TOKEN)).await;
+    assert_eq!(no_query.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        no_query
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("q"))
+    );
+
+    let blank = send(
+        &app,
+        get_with_cookie("/api/v1/search?q=%20%20&type=", TOKEN),
+    )
+    .await;
+    assert_eq!(blank.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let fields = blank.error().error.fields.expect("422 names the fields");
+    assert!(fields.contains_key("q"));
+    assert!(fields.contains_key("type"));
+
+    let unknown_type = send(
+        &app,
+        get_with_cookie("/api/v1/search?q=naruto&type=film", TOKEN),
+    )
+    .await;
+    assert_eq!(unknown_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        unknown_type
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("type"))
+    );
+}
+
+#[tokio::test]
+async fn search_serves_catalog_hits_and_marks_tracked() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "search-catalog").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    // A fresh catalog entry keeps the request off the network.
+    let items = vec![
+        catalog_item("shikimori", "20", "anime", "Naruto"),
+        catalog_item("shikimori", "21", "anime", "Naruto Shippuden"),
+    ];
+    mediatracker::services::search_catalog::store(&ctx.pool, "anime", "naruto", &items)
+        .await
+        .expect("seed the search catalog");
+
+    let tracked = seed_media(&ctx, "shikimori", "20", "anime", "Naruto", Some(220)).await;
+    seed_entry(&ctx, user_id, tracked, "in_progress", 5).await;
+
+    let reply = send(
+        &router(&ctx),
+        get_with_cookie("/api/v1/search?q=naruto&type=anime", TOKEN),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let body: mediatracker_api_types::SearchResponse = reply.json();
+    assert_eq!(body.page, 1);
+    assert_eq!(body.total_pages, 1);
+    assert_eq!(body.items.len(), 2);
+    let first = &body.items[0];
+    assert_eq!(first.provider, "shikimori");
+    assert_eq!(first.external_id, "20");
+    assert_eq!(first.title, "Naruto");
+    assert!(first.is_tracked, "the seeded entry must mark the hit");
+    assert!(!body.items[1].is_tracked);
+}
+
+#[tokio::test]
+async fn search_paginates_and_clamps_the_page() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "search-pages").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let items: Vec<CreateMediaItem> = (0..25)
+        .map(|i| {
+            catalog_item(
+                "shikimori",
+                &format!("many-{i}"),
+                "anime",
+                &format!("Many {i}"),
+            )
+        })
+        .collect();
+    mediatracker::services::search_catalog::store(&ctx.pool, "anime", "many", &items)
+        .await
+        .expect("seed 25 catalog hits");
+    let app = router(&ctx);
+
+    let first = send(
+        &app,
+        get_with_cookie("/api/v1/search?q=many&type=anime", TOKEN),
+    )
+    .await;
+    let body: mediatracker_api_types::SearchResponse = first.json();
+    assert_eq!(body.page, 1);
+    assert_eq!(body.total_pages, 2);
+    assert_eq!(body.items.len(), 24, "page size is 24");
+
+    let second = send(
+        &app,
+        get_with_cookie("/api/v1/search?q=many&type=anime&page=2", TOKEN),
+    )
+    .await;
+    let body: mediatracker_api_types::SearchResponse = second.json();
+    assert_eq!(body.page, 2);
+    assert_eq!(body.items.len(), 1);
+
+    let beyond = send(
+        &app,
+        get_with_cookie("/api/v1/search?q=many&type=anime&page=99", TOKEN),
+    )
+    .await;
+    let body: mediatracker_api_types::SearchResponse = beyond.json();
+    assert_eq!(body.page, 2, "an out-of-range page clamps to the last one");
+
+    let zero = send(
+        &app,
+        get_with_cookie("/api/v1/search?q=many&type=anime&page=0", TOKEN),
+    )
+    .await;
+    let body: mediatracker_api_types::SearchResponse = zero.json();
+    assert_eq!(body.page, 1, "page 0 clamps to the first page");
+}
+
+#[tokio::test]
+async fn media_card_requires_a_session_and_a_type() {
+    let ctx = common::TestContext::new().await;
+    let app = router(&ctx);
+
+    let anonymous = send(&app, get("/api/v1/media/manual/x?type=anime")).await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    let user_id = seed_user(&ctx, "card-type").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let no_type = send(&app, get_with_cookie("/api/v1/media/manual/x", TOKEN)).await;
+    assert_eq!(no_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        no_type
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("type"))
+    );
+
+    let bad_type = send(
+        &app,
+        get_with_cookie("/api/v1/media/manual/x?type=film", TOKEN),
+    )
+    .await;
+    assert_eq!(bad_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_type
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("type"))
+    );
+}
+
+#[tokio::test]
+async fn media_card_returns_a_tracked_title_with_progress_and_tracking() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "card-tracked").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let media = seed_media(&ctx, "shikimori", "20", "anime", "Naruto", Some(220)).await;
+    let entry_id = seed_entry(&ctx, user_id, media, "in_progress", 3).await;
+    sqlx::query("UPDATE tracking_entries SET rating = 8.5 WHERE id = $1")
+        .bind(entry_id)
+        .execute(&ctx.pool)
+        .await
+        .expect("rate the entry");
+
+    let reply = send(
+        &router(&ctx),
+        get_with_cookie("/api/v1/media/shikimori/20?type=anime", TOKEN),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.content_type(), "application/json");
+    let card: mediatracker_api_types::MediaCardDto = reply.json();
+    assert_eq!(card.media.provider, "shikimori");
+    assert_eq!(card.media.external_id, "20");
+    assert_eq!(card.media.media_type, "anime");
+    assert_eq!(card.media.title, "Naruto");
+    assert_eq!(card.media.episodes, Some(220));
+
+    let tracking = card.tracking.expect("the entry is tracked");
+    assert_eq!(tracking.id, entry_id);
+    assert_eq!(tracking.status, "in_progress");
+    assert_eq!(tracking.progress, 3);
+    assert_eq!(tracking.rating, Some(8.5));
+
+    assert_eq!(card.progress.value, 3);
+    assert_eq!(card.progress.total, Some(220));
+    assert_eq!(card.progress.unit, "эп.");
+    assert!(card.progress.has_progress);
+    assert!(card.progress.can_increment);
+    assert!(card.progress.can_decrement);
+    assert!(card.bonus.is_none(), "anime has no bonus chapters");
+    assert!(card.chapter_counts.is_none(), "anime is not chapter-based");
+}
+
+#[tokio::test]
+async fn media_card_previews_an_untracked_catalog_item_and_404s_unknown() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "card-preview").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let items = vec![catalog_item("mangaupdates", "77", "manga", "Berserk")];
+    mediatracker::services::search_catalog::store(&ctx.pool, "manga", "berserk", &items)
+        .await
+        .expect("seed the catalog entry");
+    let app = router(&ctx);
+
+    let reply = send(
+        &app,
+        get_with_cookie("/api/v1/media/mangaupdates/77?type=manga", TOKEN),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let card: mediatracker_api_types::MediaCardDto = reply.json();
+    assert_eq!(card.media.title, "Berserk");
+    assert_eq!(card.media.media_type, "manga");
+    assert!(card.tracking.is_none(), "a preview is not tracked");
+    assert_eq!(card.progress.value, 0);
+    assert_eq!(card.progress.unit, "гл.");
+    let bonus = card.bonus.expect("manga reports its bonus counter");
+    assert_eq!(bonus.read, 0);
+    assert_eq!(bonus.total, 0);
+    let counts = card.chapter_counts.expect("manga reports chapter counts");
+    assert_eq!(counts.main, 0);
+    assert_eq!(counts.bonus, 0);
+
+    let missing = send(
+        &app,
+        get_with_cookie("/api/v1/media/mangaupdates/999?type=manga", TOKEN),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert_eq!(missing.error().error.code, codes::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn media_card_totals_a_chapter_type_from_the_stored_row() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "card-manga").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let media = seed_media(&ctx, "manual", "manga-40", "manga", "Forty", Some(40)).await;
+    seed_entry(&ctx, user_id, media, "in_progress", 0).await;
+
+    let reply = send(
+        &router(&ctx),
+        get_with_cookie("/api/v1/media/manual/manga-40?type=manga", TOKEN),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let card: mediatracker_api_types::MediaCardDto = reply.json();
+    assert_eq!(card.progress.total, Some(40));
+    assert_eq!(card.progress.unit, "гл.");
+    assert!(card.progress.can_increment);
+    assert!(!card.progress.can_decrement);
 }

@@ -241,3 +241,106 @@ pub struct TrackingPatch {
     #[serde(default)]
     pub bonus_increment: Option<i32>,
 }
+
+/// One search hit: enough to paint a result row and decide whether the title
+/// is already tracked. The card itself comes from `GET /api/v1/media/...`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResultDto {
+    pub provider: String,
+    pub external_id: String,
+    pub media_type: String,
+    pub title: String,
+    pub title_english: Option<String>,
+    pub title_native: Option<String>,
+    pub title_russian: Option<String>,
+    pub poster_url: Option<String>,
+    /// Release status from the provider (`ongoing`, `released`, ...).
+    pub media_status: Option<String>,
+    pub score: Option<f64>,
+    pub format_type: Option<String>,
+    pub year: Option<i16>,
+    pub episodes: Option<i32>,
+    pub chapters: Option<i32>,
+    /// Cleaned one-paragraph description (no provider footers or markdown links).
+    pub description: Option<String>,
+    /// The user already has a tracking entry for this title.
+    pub is_tracked: bool,
+}
+
+/// `GET /api/v1/search` body. Page size is fixed at 24; `page` is clamped to
+/// `1..=total_pages`, and an empty result set still reports one page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub items: Vec<SearchResultDto>,
+    pub page: u32,
+    pub total_pages: u32,
+}
+
+/// Chapter counters read from the chapter tables (not the stored badge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterCountsDto {
+    /// Highest main chapter number / 100; split parts count as one chapter.
+    pub main: i32,
+    /// Number of bonus chapters.
+    pub bonus: i32,
+}
+
+/// The full media card for `GET /api/v1/media/{provider}/{external_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaCardDto {
+    pub media: MediaCardMediaDto,
+    /// `None` when the user does not track this title yet.
+    pub tracking: Option<TrackingEntryDto>,
+    /// Same progress block a tracking item carries; for an untracked preview
+    /// `value` is 0 and the `+` bound still reflects the total.
+    pub progress: ProgressDto,
+    /// Bonus-chapter counter; present for chapter-based media types only.
+    pub bonus: Option<BonusProgressDto>,
+    /// Row-based chapter counters; present for chapter-based media types only.
+    pub chapter_counts: Option<ChapterCountsDto>,
+}
+
+/// Everything the media card displays, read from local data only (no live
+/// provider fetch, no official-source resolve or enrich — those are jobs).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaCardMediaDto {
+    pub provider: String,
+    pub external_id: String,
+    pub media_type: String,
+    pub title: String,
+    pub title_english: Option<String>,
+    pub title_native: Option<String>,
+    pub title_russian: Option<String>,
+    pub poster_url: Option<String>,
+    pub media_status: Option<String>,
+    pub score: Option<f64>,
+    pub format_type: Option<String>,
+    pub year: Option<i16>,
+    /// Provider-declared counts. `progress.total` may be higher when the
+    /// chapter tables know more (official sources raise the badge).
+    pub episodes: Option<i32>,
+    pub chapters: Option<i32>,
+    pub volumes: Option<i32>,
+    pub pages: Option<i32>,
+    pub runtime_minutes: Option<i32>,
+    pub playtime_hours: Option<i32>,
+    pub genres: Vec<String>,
+    pub themes: Vec<String>,
+    pub description: Option<String>,
+    pub authors: Vec<String>,
+    pub artists: Vec<String>,
+    pub studios: Vec<String>,
+    pub publishers: Vec<String>,
+    pub aired_from: Option<chrono::NaiveDate>,
+    pub aired_to: Option<chrono::NaiveDate>,
+    pub premiered_season: Option<String>,
+    pub premiered_year: Option<i16>,
+    pub broadcast: Option<String>,
+    pub source: Option<String>,
+    pub duration: Option<String>,
+    pub completed: Option<bool>,
+    pub licensed: Option<bool>,
+    pub mal_id: Option<i64>,
+    pub shikimori_id: Option<i64>,
+    pub seasons: Option<i32>,
+}

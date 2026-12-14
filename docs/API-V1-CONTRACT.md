@@ -4,8 +4,9 @@
 (`mediatracker-ui`) и ходит сюда только по HTTP; общих крейтов нет, контракт —
 только этот JSON.
 
-Реализовано: Phase 0 (`bootstrap`, `auth/login`, `auth/logout`, `me`) и срез
-трекинга (`GET/PATCH/DELETE /tracking`).
+Реализовано: Phase 0 (`bootstrap`, `auth/login`, `auth/logout`, `me`), срез
+трекинга (`GET/PATCH/DELETE /tracking`), поиск (`GET /search`) и медиа-карточка
+(`GET /media/{provider}/{external_id}`).
 
 Реализация: `src/lib.rs` (`build_router`), `src/api/`, `crates/api-types/`.
 Тесты: `tests/api_phase0.rs`.
@@ -226,12 +227,103 @@ SameSite=Lax; Max-Age=0`. Сессия удаляется на сервере д
 `204` без тела. `404` — записи нет или она чужая. Повторный `DELETE` даёт
 `404`. Запись удаляется из БД, счётчики `bootstrap` меняются.
 
+## `GET /api/v1/search?q=&type=&page=`
+
+Поиск по каталогу, всегда в разрезе одного типа. В отличие от HTML-страницы,
+и `q`, и `type` **обязательны**: без них `422` с `fields`, а не «выберите
+категорию». `page` — с 1, размер страницы фиксирован (24), `page` клампится в
+`1..=total_pages`; пустой результат — одна страница.
+
+```json
+{
+  "items": [
+    {
+      "provider": "shikimori",
+      "external_id": "20",
+      "media_type": "anime",
+      "title": "Naruto",
+      "title_english": "Naruto",
+      "title_native": "ナルト",
+      "title_russian": "Наруто",
+      "poster_url": "/src-image/…",
+      "media_status": "released",
+      "score": 7.9,
+      "format_type": "TV",
+      "year": 2002,
+      "episodes": 220,
+      "chapters": null,
+      "description": "…",
+      "is_tracked": false
+    }
+  ],
+  "page": 1,
+  "total_pages": 2
+}
+```
+
+- `is_tracked` — у пользователя уже есть запись трекинга по этой паре
+  `provider/external_id`.
+- `description` очищен (без провайдерных футеров и markdown-ссылок), может
+  быть `null`.
+- Ручка делит rate limit с HTML-страницей `/search` (тот же счётчик на IP):
+  `429` + `Retry-After`.
+- Ошибки: `401`; `422` на пустой `q` / неизвестный `type`; `400 invalid_query`;
+  `429`.
+
+## `GET /api/v1/media/{provider}/{external_id}?type=`
+
+Медиа-карточка. `type` обязателен (`422` без него — дефолта «movie» нет).
+Карточка читает **только локальные данные**: строку `media_items` (если титул
+уже известен/отслеживается) или запись каталога поиска; живого запроса к
+провайдеру, официального resolve и enrich здесь нет — это будущие job'ы, а не
+GET. Если ни строки, ни каталога нет — `404`.
+
+```json
+{
+  "media": {
+    "provider": "shikimori", "external_id": "20", "media_type": "anime",
+    "title": "Naruto", "title_english": "Naruto", "title_native": "ナルト",
+    "title_russian": "Наруто", "poster_url": "/src-image/…",
+    "media_status": "released", "score": 7.9, "format_type": "TV", "year": 2002,
+    "episodes": 220, "chapters": null, "volumes": null, "pages": null,
+    "runtime_minutes": null, "playtime_hours": null,
+    "genres": ["Экшен"], "themes": [], "description": "…",
+    "authors": [], "artists": [], "studios": ["Pierrot"], "publishers": [],
+    "aired_from": "2002-10-03", "aired_to": "2007-02-08",
+    "premiered_season": "fall", "premiered_year": 2002,
+    "broadcast": null, "source": "manga", "duration": "23 мин.",
+    "completed": true, "licensed": true,
+    "mal_id": 20, "shikimori_id": 20, "seasons": null
+  },
+  "tracking": {"id": "…", "status": "in_progress", "rating": 8.5, "progress": 3,
+               "created_at": "…", "updated_at": "…"},
+  "progress": {"value": 3, "total": 220, "unit": "эп.", "has_progress": true,
+               "can_increment": true, "can_decrement": true},
+  "bonus": null,
+  "chapter_counts": null
+}
+```
+
+- `tracking` — `null`, если титул не отслеживается; тогда `progress.value = 0`,
+  но границы `+`/`−` всё равно посчитаны по `total`.
+- `progress.total` — эффективный счётчик: для главных типов он поднимается по
+  строкам глав (официальные главы выше устаревшего счётчика провайдера), ручной
+  счёт из админки не перебивается. `media.chapters`/`media.episodes` — то, что
+  записано у провайдера.
+- `bonus` и `chapter_counts` есть только у главных типов (`manga`, `manhwa`,
+  `manhua`, `novel`, `other-comics`, `comic`); у остальных — `null`.
+- `media.description` очищен; списки людей/жанров — массивы (пустой массив =
+  нет данных).
+- Ошибки: `401`; `404`; `422` на отсутствующий/неизвестный `type`;
+  `400 invalid_query`.
+
 ## Чего пока нет
 
-Медиа-карточка, эпизоды/главы, поиск, календарь, статистика, настройки,
-админка, jobs. CSRF-токена нет (`SameSite=Lax` + только GET/login/logout/
-tracking). Сессия фиксированная, 30 дней, без продления. Rate limit считается
-в памяти процесса, то есть умножается на число реплик.
+Эпизоды/главы и сезоны (списки и переключатели), добавление в трекинг через
+API, календарь, статистика, настройки, админка, job'ы. CSRF-токена нет
+(`SameSite=Lax` + только GET/login/logout/tracking). Сессия фиксированная,
+30 дней, без продления. Rate limit считается в памяти процесса, то есть
+умножается на число реплик.
 
 Эндпоинты, которые появятся дальше, описаны в
 `docs/research/ui-migration/BACKEND-CONTRACT.md` §9.2; их форма там —

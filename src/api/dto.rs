@@ -5,12 +5,108 @@
 //! have.
 
 use mediatracker_api_types::{
-    BonusProgressDto, MediaSlimDto, ProgressDto, TrackingEntryDto, TrackingItemDto, UserDto,
+    BonusProgressDto, MediaCardMediaDto, MediaSlimDto, ProgressDto, SearchResultDto,
+    TrackingEntryDto, TrackingItemDto, UserDto,
 };
 
-use crate::models::tracking_entry::TrackingEntryWithMedia;
+use crate::models::media_item::CreateMediaItem;
+use crate::models::tracking_entry::{TrackingEntry, TrackingEntryWithMedia};
 use crate::models::user::User;
 use crate::routes::progress::ProgressRow;
+
+pub(crate) fn tracking_entry_dto(entry: &TrackingEntry) -> TrackingEntryDto {
+    TrackingEntryDto {
+        id: entry.id,
+        status: entry.status.clone(),
+        rating: entry.rating,
+        progress: entry.progress,
+        created_at: entry.created_at,
+        updated_at: entry.updated_at,
+    }
+}
+
+pub(crate) fn search_result_dto(item: &CreateMediaItem) -> SearchResultDto {
+    SearchResultDto {
+        provider: item.provider.clone(),
+        external_id: item.external_id.clone(),
+        media_type: item.media_type.clone(),
+        title: item.title.clone(),
+        title_english: item.title_english.clone(),
+        title_native: item.title_native.clone(),
+        title_russian: item.title_russian.clone(),
+        poster_url: item.poster_url.clone(),
+        media_status: item.status.clone(),
+        score: item.score,
+        format_type: item.format_type.clone(),
+        year: item.year,
+        episodes: item.episodes,
+        chapters: item.chapters,
+        description: crate::utils::clean_description(item.description.clone()),
+        is_tracked: item.is_tracked,
+    }
+}
+
+pub(crate) fn media_card_media_dto(item: &CreateMediaItem) -> MediaCardMediaDto {
+    MediaCardMediaDto {
+        provider: item.provider.clone(),
+        external_id: item.external_id.clone(),
+        media_type: item.media_type.clone(),
+        title: item.title.clone(),
+        title_english: item.title_english.clone(),
+        title_native: item.title_native.clone(),
+        title_russian: item.title_russian.clone(),
+        poster_url: item.poster_url.clone(),
+        media_status: item.status.clone(),
+        score: item.score,
+        format_type: item.format_type.clone(),
+        year: item.year,
+        episodes: item.episodes,
+        chapters: item.chapters,
+        volumes: item.volumes,
+        pages: item.pages,
+        runtime_minutes: item.runtime_minutes,
+        playtime_hours: item.playtime_hours,
+        genres: item.genres.clone(),
+        themes: item.themes.clone(),
+        description: crate::utils::clean_description(item.description.clone()),
+        authors: item.authors.clone(),
+        artists: item.artists.clone(),
+        studios: item.studios.clone(),
+        publishers: item.publishers.clone(),
+        aired_from: item.aired_from,
+        aired_to: item.aired_to,
+        premiered_season: item.premiered_season.clone(),
+        premiered_year: item.premiered_year,
+        broadcast: item.broadcast.clone(),
+        source: item.source.clone(),
+        duration: item.duration.clone(),
+        completed: item.completed,
+        licensed: item.licensed,
+        mal_id: item.mal_id,
+        shikimori_id: item.shikimori_id,
+        seasons: item.seasons,
+    }
+}
+
+pub(crate) fn progress_dto(row: &ProgressRow, total: Option<i32>) -> ProgressDto {
+    ProgressDto {
+        value: row.progress_display,
+        total,
+        unit: row.progress_unit.clone(),
+        has_progress: row.has_progress,
+        can_increment: row.can_increment,
+        can_decrement: row.can_decrement,
+    }
+}
+
+pub(crate) fn bonus_dto(row: &ProgressRow) -> BonusProgressDto {
+    BonusProgressDto {
+        read: row.bonus_read,
+        total: row.bonus_total,
+        can_increment: row.can_increment_bonus,
+        can_decrement: row.can_decrement_bonus,
+    }
+}
 
 pub(crate) fn user_dto(user: &User) -> UserDto {
     UserDto {
@@ -58,29 +154,10 @@ pub(crate) fn tracking_item(
     };
 
     TrackingItemDto {
-        entry: TrackingEntryDto {
-            id: entry_with_media.entry.id,
-            status: entry_with_media.entry.status.clone(),
-            rating: entry_with_media.entry.rating,
-            progress: entry_with_media.entry.progress,
-            created_at: entry_with_media.entry.created_at,
-            updated_at: entry_with_media.entry.updated_at,
-        },
+        entry: tracking_entry_dto(&entry_with_media.entry),
         media: media_slim(entry_with_media),
-        progress: ProgressDto {
-            value: row.progress_display,
-            total: entry_with_media.media.total_count(),
-            unit: row.progress_unit.clone(),
-            has_progress: row.has_progress,
-            can_increment: row.can_increment,
-            can_decrement: row.can_decrement,
-        },
-        bonus: bonus.map(|_| BonusProgressDto {
-            read: row.bonus_read,
-            total: row.bonus_total,
-            can_increment: row.can_increment_bonus,
-            can_decrement: row.can_decrement_bonus,
-        }),
+        progress: progress_dto(&row, entry_with_media.media.total_count()),
+        bonus: bonus.map(|_| bonus_dto(&row)),
     }
 }
 

@@ -80,7 +80,10 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
             "/api/manga/{provider}/{external_id}/chapters",
             get(media::get_chapters),
         )
-        .route_layer(from_fn_with_state(search_limiter, rate_limit_middleware));
+        .route_layer(from_fn_with_state(
+            search_limiter.clone(),
+            rate_limit_middleware,
+        ));
 
     // Public routes
     let public_routes = Router::new()
@@ -247,9 +250,24 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
             "/tracking/{id}",
             axum::routing::patch(api::tracking::patch).delete(api::tracking::delete),
         )
+        .route(
+            "/media/{provider}/{external_id}",
+            get(api::media_card::media_card),
+        )
         .route_layer(from_fn_with_state(state.clone(), api::api_auth_middleware));
 
+    // Search fans out to providers, so it shares the search limiter with the
+    // HTML page (an API client cannot dodge the budget by switching surfaces).
+    let api_search_routes = Router::new()
+        .route("/search", get(api::search::search))
+        .route_layer(from_fn_with_state(state.clone(), api::api_auth_middleware))
+        .route_layer(from_fn_with_state(
+            search_limiter,
+            api::rate_limit::api_rate_limit_middleware,
+        ));
+
     let api_routes = api_public_routes
+        .merge(api_search_routes)
         .merge(api_protected_routes)
         .fallback(api::not_found);
 

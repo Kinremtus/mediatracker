@@ -170,7 +170,7 @@ impl Fallback {
 }
 
 /// Media types whose progress unit is a chapter (see `MediaItem::total_count`).
-fn is_chapter_type(media_type: &str) -> bool {
+pub(crate) fn is_chapter_type(media_type: &str) -> bool {
     matches!(
         media_type,
         "manga" | "manhwa" | "manhua" | "novel" | "other-comics" | "comic"
@@ -302,7 +302,11 @@ pub async fn chapter_counts(
 /// -> 281; для tracked счётчик уже поднят, `max` безвреден), но ручной счёт —
 /// ground truth из админки и никогда не перебивается (manual=45 < 81 ->
 /// остаётся 45).
-fn effective_total_count(db_count: Option<i32>, main_count: i64, manual: bool) -> Option<i32> {
+pub(crate) fn effective_total_count(
+    db_count: Option<i32>,
+    main_count: i64,
+    manual: bool,
+) -> Option<i32> {
     if manual {
         return db_count;
     }

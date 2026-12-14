@@ -12,7 +12,7 @@ use crate::models::media_item::CreateMediaItem;
 use crate::services::search;
 use crate::services::search_catalog;
 
-const ITEMS_PER_PAGE: usize = 24;
+pub(crate) const ITEMS_PER_PAGE: usize = 24;
 
 #[derive(Debug)]
 struct PageItem {
@@ -141,7 +141,11 @@ pub async fn get_search(
 /// the live search (official sources, then the provider chains) and stores the
 /// answer so the next search of the same query is instant. A failed lookup or
 /// store only costs speed — the live answer is served regardless.
-async fn load_results(state: &AppState, media_type: &str, query: &str) -> Vec<CreateMediaItem> {
+pub(crate) async fn load_results(
+    state: &AppState,
+    media_type: &str,
+    query: &str,
+) -> Vec<CreateMediaItem> {
     match search_catalog::lookup(&state.db, media_type, query).await {
         Ok(Some(items)) => return items,
         Ok(None) => {}
@@ -156,7 +160,11 @@ async fn load_results(state: &AppState, media_type: &str, query: &str) -> Vec<Cr
 
 /// Fill `is_tracked` for every result with a single batched query (P2-F),
 /// instead of one `find_entry_by_media` round-trip per item.
-async fn mark_tracked(state: &AppState, user_id: uuid::Uuid, items: &mut [CreateMediaItem]) {
+pub(crate) async fn mark_tracked(
+    state: &AppState,
+    user_id: uuid::Uuid,
+    items: &mut [CreateMediaItem],
+) {
     let pairs: Vec<(String, String)> = items
         .iter()
         .map(|i| (i.provider.clone(), i.external_id.clone()))
