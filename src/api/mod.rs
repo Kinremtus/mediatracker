@@ -11,6 +11,7 @@ pub mod bootstrap;
 mod dto;
 mod error;
 pub(crate) mod rate_limit;
+pub mod tracking;
 
 pub(crate) use error::not_found;
 

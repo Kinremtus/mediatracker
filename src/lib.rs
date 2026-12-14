@@ -242,6 +242,11 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
         .route("/bootstrap", get(api::bootstrap::bootstrap))
         .route("/auth/logout", post(api::auth::logout))
         .route("/me", get(api::account::me))
+        .route("/tracking", get(api::tracking::list))
+        .route(
+            "/tracking/{id}",
+            axum::routing::patch(api::tracking::patch).delete(api::tracking::delete),
+        )
         .route_layer(from_fn_with_state(state.clone(), api::api_auth_middleware));
 
     let api_routes = api_public_routes

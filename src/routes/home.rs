@@ -35,6 +35,7 @@ pub struct SidebarStats {
     pub completed: i32,
     pub planned: i32,
     pub dropped: i32,
+    pub paused: i32,
     pub role: String,
 }
 
@@ -42,16 +43,17 @@ pub struct SidebarStats {
 /// page. Building `SidebarStats` inline in each route used to mean
 /// seven byte-identical copies that could drift apart.
 pub async fn get_sidebar_stats(state: &AppState, user: &CurrentUser) -> SidebarStats {
-    let (ip, cp, pp, dp) = state
+    let counts = state
         .tracking
         .get_status_counts(user.id)
         .await
         .unwrap_or_default();
     SidebarStats {
-        in_progress: ip,
-        completed: cp,
-        planned: pp,
-        dropped: dp,
+        in_progress: counts.in_progress,
+        completed: counts.completed,
+        planned: counts.planned,
+        dropped: counts.dropped,
+        paused: counts.paused,
         role: user.role.clone(),
     }
 }

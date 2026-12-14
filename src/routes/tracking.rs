@@ -877,7 +877,7 @@ struct MessagePartial {
 
 /// `ProgressRow` plus the separate bonus-chapter counter. `from_entry` is sync
 /// (no DB); the bonus counts live in `series_chapters`, so resolve them here.
-async fn progress_row_with_bonus(
+pub(crate) async fn progress_row_with_bonus(
     state: &AppState,
     user_id: Uuid,
     ewm: &TrackingEntryWithMedia,

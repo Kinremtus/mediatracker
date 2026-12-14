@@ -27,6 +27,7 @@ pub async fn bootstrap(user: CurrentUser, State(state): State<AppState>) -> Resp
             completed: counts.completed,
             planned: counts.planned,
             dropped: counts.dropped,
+            paused: counts.paused,
         },
         media_types: dto::media_type_keys(),
         statuses: dto::status_keys(),

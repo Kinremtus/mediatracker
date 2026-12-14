@@ -1,10 +1,12 @@
-//! Contract tests for the Phase 0 `/api/v1` surface.
+//! Contract tests for the `/api/v1` surface.
 //!
-//! These exercise the real router (`mediatracker::build_router`) against a real
-//! Postgres from the shared harness, with a `sessions` row inserted for a known
-//! token instead of the `Extension(CurrentUser)` shortcut the HTML route tests
-//! use. That means the auth middleware, the cookie parsing and the error
-//! envelope are all on the path under test.
+//! Phase 0 pins auth and bootstrap; the tracking slice pins the list, the
+//! patch and the delete. Everything runs against the real router
+//! (`mediatracker::build_router`) and a real Postgres from the shared harness,
+//! with a `sessions` row inserted for a known token instead of the
+//! `Extension(CurrentUser)` shortcut the HTML route tests use. That means the
+//! auth middleware, the cookie parsing and the error envelope are all on the
+//! path under test.
 //!
 //! What is pinned here, per endpoint: status code, `Content-Type`, the JSON
 //! body (deserialized into the shared wire types, so a renamed or dropped field
@@ -19,7 +21,7 @@ use mediatracker::models::user::CreateUser;
 use mediatracker::services::auth::hash_token;
 use mediatracker::{RouterLimiters, build_router};
 use mediatracker_api_types::{
-    ApiErrorResponse, BootstrapResponse, LoginRequest, UserResponse, codes,
+    ApiErrorResponse, BootstrapResponse, LoginRequest, TrackingListResponse, UserResponse, codes,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -28,6 +30,8 @@ use uuid::Uuid;
 const PASSWORD: &str = "correct-horse-battery-staple";
 /// The raw token the tests plant in `sessions`; only its sha256 is stored.
 const TOKEN: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
+/// A second session, for the ownership-scoping tests.
+const TOKEN_B: &str = "1a2b3c4d-5e6f-4708-9a0b-1c2d3e4f5061";
 
 fn router(ctx: &common::TestContext) -> Router {
     build_router(ctx.state.clone(), RouterLimiters::new(10, 30))
@@ -94,6 +98,76 @@ fn with_cookie(request: Request<Body>, raw_token: &str) -> Request<Body> {
             .expect("a valid Cookie header"),
     );
     Request::from_parts(parts, body)
+}
+
+fn patch_json(uri: &str, body: &impl serde::Serialize) -> Request<Body> {
+    Request::builder()
+        .method("PATCH")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(body).expect("serialize the body"),
+        ))
+        .expect("build a JSON PATCH request")
+}
+
+fn delete(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method("DELETE")
+        .uri(uri)
+        .body(Body::empty())
+        .expect("build a DELETE request")
+}
+
+/// Insert a media row through SQL (the API has no create-media endpoint yet)
+/// and return its id. `total` fills `episodes` for anime/series, `chapters`
+/// for everything else, so a progress row has a total to render.
+async fn seed_media(
+    ctx: &common::TestContext,
+    provider: &str,
+    external_id: &str,
+    media_type: &str,
+    title: &str,
+    total: Option<i32>,
+) -> Uuid {
+    let (episodes, chapters) = if matches!(media_type, "anime" | "series") {
+        (total, None)
+    } else {
+        (None, total)
+    };
+    sqlx::query_scalar(
+        "INSERT INTO media_items (provider, external_id, media_type, title, episodes, chapters) \
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+    )
+    .bind(provider)
+    .bind(external_id)
+    .bind(media_type)
+    .bind(title)
+    .bind(episodes)
+    .bind(chapters)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("seed a media item")
+}
+
+async fn seed_entry(
+    ctx: &common::TestContext,
+    user_id: Uuid,
+    media_id: Uuid,
+    status: &str,
+    progress: i32,
+) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO tracking_entries (user_id, media_id, status, progress) \
+         VALUES ($1, $2, $3, $4) RETURNING id",
+    )
+    .bind(user_id)
+    .bind(media_id)
+    .bind(status)
+    .bind(progress)
+    .fetch_one(&ctx.pool)
+    .await
+    .expect("seed a tracking entry")
 }
 
 struct Reply {
@@ -214,6 +288,7 @@ async fn bootstrap_returns_the_user_registries_and_counts() {
     assert_eq!(body.counts.completed, 0);
     assert_eq!(body.counts.planned, 0);
     assert_eq!(body.counts.dropped, 0);
+    assert_eq!(body.counts.paused, 0);
     // Registry comes from the same lists the HTML pages render: plain keys, in
     // the order the pages show them.
     assert_eq!(
@@ -632,4 +707,444 @@ mod client_contract {
         #[serde(default)]
         pub telegram: bool,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Tracking slice: list, patch, delete.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tracking_list_requires_a_session() {
+    let ctx = common::TestContext::new().await;
+
+    let reply = send(&router(&ctx), get("/api/v1/tracking")).await;
+
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    reply.assert_no_redirect();
+    assert_eq!(reply.error().error.code, codes::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn tracking_list_returns_media_progress_and_no_bonus_walk() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "tracking-list").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let anime = seed_media(&ctx, "manual", "anime-1", "anime", "Alpha", Some(12)).await;
+    let older = seed_entry(&ctx, user_id, anime, "in_progress", 3).await;
+    let manga = seed_media(&ctx, "manual", "manga-1", "manga", "Beta", Some(40)).await;
+    let newer = seed_entry(&ctx, user_id, manga, "paused", 0).await;
+    // Make the ordering deterministic: the list is updated_at DESC.
+    sqlx::query("UPDATE tracking_entries SET updated_at = NOW() - INTERVAL '1 hour' WHERE id = $1")
+        .bind(older)
+        .execute(&ctx.pool)
+        .await
+        .expect("age one entry");
+
+    let reply = send(&router(&ctx), get_with_cookie("/api/v1/tracking", TOKEN)).await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.content_type(), "application/json");
+    let body: TrackingListResponse = reply.json();
+    assert_eq!(body.items.len(), 2);
+    assert_eq!(body.items[0].entry.id, newer, "updated_at DESC");
+    assert_eq!(body.items[1].entry.id, older);
+
+    let paused = &body.items[0];
+    assert_eq!(paused.entry.status, "paused");
+    assert_eq!(paused.entry.progress, 0);
+    assert_eq!(paused.media.provider, "manual");
+    assert_eq!(paused.media.external_id, "manga-1");
+    assert_eq!(paused.media.media_type, "manga");
+    assert_eq!(paused.media.title, "Beta");
+    assert_eq!(paused.progress.value, 0);
+    assert_eq!(paused.progress.total, Some(40));
+    assert_eq!(paused.progress.unit, "гл.");
+    assert!(paused.progress.can_increment);
+    assert!(!paused.progress.can_decrement);
+    assert!(
+        paused.bonus.is_none(),
+        "the list must not walk chapters per item"
+    );
+
+    let in_progress = &body.items[1];
+    assert_eq!(in_progress.progress.value, 3);
+    assert_eq!(in_progress.progress.total, Some(12));
+    assert_eq!(in_progress.progress.unit, "эп.");
+    assert!(in_progress.progress.can_decrement);
+    assert!(in_progress.progress.can_increment);
+
+    // Pin the wire names the client will parse.
+    let raw: serde_json::Value = reply.json();
+    let item = &raw["items"][1];
+    assert!(item["entry"].get("created_at").is_some());
+    assert!(item["entry"].get("updated_at").is_some());
+    assert!(item["media"].get("genres").is_some());
+    assert!(item["media"].get("poster_url").is_some());
+    assert_eq!(item["bonus"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn tracking_list_filters_by_status_type_and_query() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "tracking-filters").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let alpha = seed_media(&ctx, "manual", "alpha", "anime", "Alpha", Some(12)).await;
+    seed_entry(&ctx, user_id, alpha, "in_progress", 1).await;
+    let beta = seed_media(&ctx, "manual", "beta", "manga", "Beta", Some(20)).await;
+    seed_entry(&ctx, user_id, beta, "paused", 0).await;
+    let gamma = seed_media(&ctx, "manual", "gamma", "manga", "Gamma", Some(30)).await;
+    seed_entry(&ctx, user_id, gamma, "paused", 5).await;
+
+    let app = router(&ctx);
+    let count = |reply: &Reply| reply.json::<TrackingListResponse>().items.len();
+
+    let paused = send(
+        &app,
+        get_with_cookie("/api/v1/tracking?status=paused", TOKEN),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK);
+    assert_eq!(count(&paused), 2);
+
+    let manga = send(&app, get_with_cookie("/api/v1/tracking?type=manga", TOKEN)).await;
+    assert_eq!(count(&manga), 2);
+
+    let search = send(&app, get_with_cookie("/api/v1/tracking?q=bet", TOKEN)).await;
+    assert_eq!(count(&search), 1);
+
+    let combined = send(
+        &app,
+        get_with_cookie("/api/v1/tracking?status=paused&type=manga&q=amm", TOKEN),
+    )
+    .await;
+    assert_eq!(count(&combined), 1);
+
+    let bad_status = send(
+        &app,
+        get_with_cookie("/api/v1/tracking?status=watching", TOKEN),
+    )
+    .await;
+    assert_eq!(bad_status.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let error = bad_status.error().error;
+    assert_eq!(error.code, codes::VALIDATION);
+    assert!(
+        error
+            .fields
+            .is_some_and(|fields| fields.contains_key("status"))
+    );
+
+    let bad_type = send(&app, get_with_cookie("/api/v1/tracking?type=film", TOKEN)).await;
+    assert_eq!(bad_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_type
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("type"))
+    );
+}
+
+#[tokio::test]
+async fn tracking_patch_updates_status_rating_and_progress() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "tracking-patch").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let anime = seed_media(&ctx, "manual", "patch-anime", "anime", "Patch Me", Some(12)).await;
+    let entry_id = seed_entry(&ctx, user_id, anime, "in_progress", 2).await;
+
+    let reply = send(
+        &router(&ctx),
+        with_cookie(
+            patch_json(
+                &format!("/api/v1/tracking/{entry_id}"),
+                &serde_json::json!({"status": "completed", "rating": 9.5, "progress": 7}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let item: mediatracker_api_types::TrackingItemDto = reply.json();
+    assert_eq!(item.entry.status, "completed");
+    assert_eq!(item.entry.rating, Some(9.5));
+    assert_eq!(item.entry.progress, 7);
+    assert_eq!(item.progress.value, 7);
+    assert_eq!(item.progress.total, Some(12));
+    let bonus = item.bonus.expect("PATCH computes the bonus counter");
+    assert_eq!(bonus.total, 0);
+
+    // Persisted, not just echoed.
+    let list = send(&router(&ctx), get_with_cookie("/api/v1/tracking", TOKEN)).await;
+    let body: TrackingListResponse = list.json();
+    assert_eq!(body.items[0].entry.status, "completed");
+    assert_eq!(body.items[0].entry.rating, Some(9.5));
+    assert_eq!(body.items[0].entry.progress, 7);
+}
+
+#[tokio::test]
+async fn tracking_patch_increments_from_the_current_value_and_clamps_at_zero() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "tracking-increment").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let anime = seed_media(&ctx, "manual", "inc-anime", "anime", "Increment", Some(12)).await;
+    let entry_id = seed_entry(&ctx, user_id, anime, "in_progress", 2).await;
+    let uri = format!("/api/v1/tracking/{entry_id}");
+    let app = router(&ctx);
+
+    let up = send(
+        &app,
+        with_cookie(
+            patch_json(&uri, &serde_json::json!({"increment": 1})),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(up.status, StatusCode::OK);
+    assert_eq!(
+        up.json::<mediatracker_api_types::TrackingItemDto>()
+            .entry
+            .progress,
+        3
+    );
+
+    let down = send(
+        &app,
+        with_cookie(
+            patch_json(&uri, &serde_json::json!({"increment": -10})),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(down.status, StatusCode::OK);
+    assert_eq!(
+        down.json::<mediatracker_api_types::TrackingItemDto>()
+            .entry
+            .progress,
+        0,
+        "a large negative delta must clamp at zero, not go negative"
+    );
+
+    let absolute = send(
+        &app,
+        with_cookie(patch_json(&uri, &serde_json::json!({"progress": 5})), TOKEN),
+    )
+    .await;
+    assert_eq!(absolute.status, StatusCode::OK);
+    assert_eq!(
+        absolute
+            .json::<mediatracker_api_types::TrackingItemDto>()
+            .entry
+            .progress,
+        5
+    );
+}
+
+#[tokio::test]
+async fn tracking_patch_rejects_an_unknown_status() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "tracking-bad-status").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let anime = seed_media(&ctx, "manual", "bad-anime", "anime", "Bad", Some(12)).await;
+    let entry_id = seed_entry(&ctx, user_id, anime, "in_progress", 1).await;
+
+    let reply = send(
+        &router(&ctx),
+        with_cookie(
+            patch_json(
+                &format!("/api/v1/tracking/{entry_id}"),
+                &serde_json::json!({"status": "watching"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+
+    assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let error = reply.error().error;
+    assert_eq!(error.code, codes::VALIDATION);
+    assert!(
+        error
+            .fields
+            .as_ref()
+            .is_some_and(|fields| fields.contains_key("status")),
+        "422 must name the status field"
+    );
+
+    let status: String = sqlx::query_scalar("SELECT status FROM tracking_entries WHERE id = $1")
+        .bind(entry_id)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("read the untouched status");
+    assert_eq!(status, "in_progress");
+}
+
+#[tokio::test]
+async fn tracking_patch_rejects_conflicting_or_empty_fields() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "tracking-conflicts").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let anime = seed_media(
+        &ctx,
+        "manual",
+        "conflict-anime",
+        "anime",
+        "Conflict",
+        Some(12),
+    )
+    .await;
+    let entry_id = seed_entry(&ctx, user_id, anime, "in_progress", 1).await;
+    let uri = format!("/api/v1/tracking/{entry_id}");
+    let app = router(&ctx);
+
+    let both = send(
+        &app,
+        with_cookie(
+            patch_json(&uri, &serde_json::json!({"progress": 4, "increment": 1})),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(both.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        both.error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("increment"))
+    );
+
+    let bonus_and_progress = send(
+        &app,
+        with_cookie(
+            patch_json(
+                &uri,
+                &serde_json::json!({"progress": 4, "bonus_increment": 1}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bonus_and_progress.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bonus_and_progress
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("bonus_increment"))
+    );
+
+    // A bonus step must not swallow a status change silently.
+    let bonus_and_status = send(
+        &app,
+        with_cookie(
+            patch_json(
+                &uri,
+                &serde_json::json!({"bonus_increment": 1, "status": "completed"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bonus_and_status.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bonus_and_status
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("bonus_increment"))
+    );
+
+    let empty = send(
+        &app,
+        with_cookie(patch_json(&uri, &serde_json::json!({})), TOKEN),
+    )
+    .await;
+    assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(empty.error().error.code, codes::VALIDATION);
+    assert!(empty.error().error.fields.is_none());
+}
+
+#[tokio::test]
+async fn tracking_patch_and_delete_are_scoped_to_the_owner() {
+    let ctx = common::TestContext::new().await;
+    let owner = seed_user(&ctx, "tracking-owner").await;
+    seed_session(&ctx, owner, TOKEN).await;
+    let intruder = seed_user(&ctx, "tracking-intruder").await;
+    seed_session(&ctx, intruder, TOKEN_B).await;
+
+    let anime = seed_media(&ctx, "manual", "owned-anime", "anime", "Mine", Some(12)).await;
+    let entry_id = seed_entry(&ctx, owner, anime, "in_progress", 1).await;
+    let uri = format!("/api/v1/tracking/{entry_id}");
+    let app = router(&ctx);
+
+    let patch = send(
+        &app,
+        with_cookie(
+            patch_json(&uri, &serde_json::json!({"status": "dropped"})),
+            TOKEN_B,
+        ),
+    )
+    .await;
+    assert_eq!(patch.status, StatusCode::NOT_FOUND);
+
+    let delete = send(&app, with_cookie(delete(&uri), TOKEN_B)).await;
+    assert_eq!(delete.status, StatusCode::NOT_FOUND);
+
+    let list = send(&app, get_with_cookie("/api/v1/tracking", TOKEN)).await;
+    assert_eq!(list.json::<TrackingListResponse>().items.len(), 1);
+}
+
+#[tokio::test]
+async fn tracking_delete_returns_204_and_removes_the_entry() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "tracking-delete").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let anime = seed_media(&ctx, "manual", "delete-anime", "anime", "Delete", Some(12)).await;
+    let entry_id = seed_entry(&ctx, user_id, anime, "in_progress", 1).await;
+    let uri = format!("/api/v1/tracking/{entry_id}");
+    let app = router(&ctx);
+
+    let reply = send(&app, with_cookie(delete(&uri), TOKEN)).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT);
+    assert!(reply.body.is_empty(), "204 carries no body");
+
+    let list = send(&app, get_with_cookie("/api/v1/tracking", TOKEN)).await;
+    assert_eq!(list.json::<TrackingListResponse>().items.len(), 0);
+
+    let again = send(&app, with_cookie(delete(&uri), TOKEN)).await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+    assert_eq!(again.error().error.code, codes::NOT_FOUND);
+
+    let bootstrap = send(&app, get_with_cookie("/api/v1/bootstrap", TOKEN)).await;
+    assert_eq!(bootstrap.json::<BootstrapResponse>().counts.in_progress, 0);
+}
+
+#[tokio::test]
+async fn bootstrap_counts_include_paused() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "counts-paused").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let anime = seed_media(
+        &ctx,
+        "manual",
+        "counts-anime",
+        "anime",
+        "Watching",
+        Some(12),
+    )
+    .await;
+    seed_entry(&ctx, user_id, anime, "in_progress", 1).await;
+    let manga = seed_media(&ctx, "manual", "counts-manga", "manga", "Paused", Some(20)).await;
+    seed_entry(&ctx, user_id, manga, "paused", 4).await;
+
+    let reply = send(&router(&ctx), get_with_cookie("/api/v1/bootstrap", TOKEN)).await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let body: BootstrapResponse = reply.json();
+    assert_eq!(body.counts.in_progress, 1);
+    assert_eq!(body.counts.paused, 1, "paused must reach the client");
+    assert_eq!(body.counts.completed, 0);
 }

@@ -11,6 +11,19 @@ pub struct TrackingService {
     db: PgPool,
 }
 
+/// Sidebar counters, one per tracked status.
+///
+/// A struct rather than a tuple: the paused status made the positional form
+/// unreadable, and every caller needs the same named fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatusCounts {
+    pub in_progress: i32,
+    pub completed: i32,
+    pub planned: i32,
+    pub dropped: i32,
+    pub paused: i32,
+}
+
 impl TrackingService {
     pub fn new(db: PgPool) -> Self {
         Self { db }
@@ -323,10 +336,8 @@ impl TrackingService {
         Ok(())
     }
 
-    pub async fn get_status_counts(
-        &self,
-        user_id: Uuid,
-    ) -> Result<(i32, i32, i32, i32), anyhow::Error> {
+    /// One counter per tracked status, paused included.
+    pub async fn get_status_counts(&self, user_id: Uuid) -> Result<StatusCounts, anyhow::Error> {
         let rows: Vec<(String, i32)> = sqlx::query_as(
             "SELECT status, COUNT(*)::int as count FROM tracking_entries WHERE user_id = $1 GROUP BY status",
         )
@@ -334,20 +345,18 @@ impl TrackingService {
         .fetch_all(&self.db)
         .await?;
 
-        let mut in_progress = 0i32;
-        let mut completed = 0i32;
-        let mut planned = 0i32;
-        let mut dropped = 0i32;
+        let mut counts = StatusCounts::default();
         for (status, count) in rows {
             match status.as_str() {
-                "in_progress" => in_progress = count,
-                "completed" => completed = count,
-                "planned" => planned = count,
-                "dropped" => dropped = count,
+                "in_progress" => counts.in_progress = count,
+                "completed" => counts.completed = count,
+                "planned" => counts.planned = count,
+                "dropped" => counts.dropped = count,
+                "paused" => counts.paused = count,
                 _ => {}
             }
         }
-        Ok((in_progress, completed, planned, dropped))
+        Ok(counts)
     }
 
     pub async fn find_entry_by_media(

@@ -1,8 +1,11 @@
-# `/api/v1` — контракт Phase 0
+# `/api/v1` — контракт
 
 Дата: 2026-12-14. Сервер: этот репозиторий (AGPL). Клиент живёт отдельно
 (`mediatracker-ui`) и ходит сюда только по HTTP; общих крейтов нет, контракт —
 только этот JSON.
+
+Реализовано: Phase 0 (`bootstrap`, `auth/login`, `auth/logout`, `me`) и срез
+трекинга (`GET/PATCH/DELETE /tracking`).
 
 Реализация: `src/lib.rs` (`build_router`), `src/api/`, `crates/api-types/`.
 Тесты: `tests/api_phase0.rs`.
@@ -31,6 +34,7 @@
 | HTTP | `code` | Когда |
 | --- | --- | --- |
 | 400 | `invalid_json` | тело не разбирается как JSON |
+| 400 | `invalid_query` | строка запроса не разбирается под параметры ручки |
 | 401 | `unauthorized` | нет cookie, сессия неизвестна или истекла |
 | 401 | `invalid_credentials` | неверная пара логин/пароль (не говорит, что именно) |
 | 404 | `not_found` | неизвестный путь под `/api/v1` |
@@ -55,7 +59,7 @@
     "role": "user",
     "default_search_type": "movie"
   },
-  "counts": {"in_progress": 3, "completed": 12, "planned": 7, "dropped": 1},
+  "counts": {"in_progress": 3, "completed": 12, "planned": 7, "dropped": 1, "paused": 2},
   "media_types": ["anime", "manga", "manhwa", "manhua", "novel", "comic",
                   "other-comics", "movie", "series", "dramas", "cartoons",
                   "animated-movies", "game", "book"],
@@ -69,9 +73,8 @@
   контракта, presentation выбирает клиент.
 - `user.default_search_type` **отсутствует**, если пользователь ничего не
   выбирал (не `null`, не `""`). Сервер отдаёт поле только со значением.
-- `counts` считает записи трекинга по статусам; `paused` в контракте Phase 0
-  счётчика не имеет, потому что `TrackingService::get_status_counts` его не
-  отдаёт.
+- `counts` — по одному счётчику на каждый статус, `paused` включён (клиент
+  может его игнорировать: лишние поля в ответах допустимы).
 - `features.admin` — роль `admin`/`moderator` (та же проверка, что у `/admin`).
 - `features.telegram` — на сервере задан `TELEGRAM_BOT_TOKEN`, а не настройка
   конкретного пользователя.
@@ -113,13 +116,123 @@ SameSite=Lax; Max-Age=0`. Сессия удаляется на сервере д
 
 `200 {"user":{...}}` или `401`.
 
-## Чего в Phase 0 нет
+## `GET /api/v1/tracking`
 
-Трекинг, медиа-карточка, эпизоды/главы, поиск, календарь, статистика,
-настройки, админка, jobs. CSRF-токена нет (`SameSite=Lax` + только
-GET/login/logout). Сессия фиксированная, 30 дней, без продления. Rate limit
-считается в памяти процесса, то есть умножается на число реплик.
+Список трекинга пользователя, `updated_at` по убыванию. Пагинации в этом срезе
+нет.
 
-Эндпоинты, которые появятся в Phase 1, описаны в
+Параметры (все необязательные, пустое значение = «все»):
+
+| Параметр | Значения |
+| --- | --- |
+| `status` | `in_progress`, `completed`, `planned`, `dropped`, `paused` |
+| `type` | 14 ключей из `bootstrap.media_types` |
+| `q` | подстрока названия, регистронезависимо; по краям обрезается |
+
+Неизвестный `status`/`type` — `422` с `fields`. Ошибки: `401`.
+
+```json
+{
+  "items": [
+    {
+      "entry": {
+        "id": "0d1f…",
+        "status": "in_progress",
+        "rating": 8.5,
+        "progress": 3,
+        "created_at": "2026-12-01T10:00:00Z",
+        "updated_at": "2026-12-14T12:30:00Z"
+      },
+      "media": {
+        "provider": "shikimori",
+        "external_id": "20",
+        "media_type": "anime",
+        "title": "Naruto",
+        "title_english": "Naruto",
+        "title_native": "ナルト",
+        "title_russian": "Наруто",
+        "poster_url": "/src-image/shikimori/uploads/poster/original/…",
+        "media_status": "released",
+        "score": 7.9,
+        "format_type": "TV",
+        "year": 2002,
+        "episodes": 220,
+        "chapters": null,
+        "volumes": null,
+        "pages": null,
+        "runtime_minutes": null,
+        "playtime_hours": null,
+        "genres": ["Экшен", "Приключения"]
+      },
+      "progress": {
+        "value": 3,
+        "total": 220,
+        "unit": "эп.",
+        "has_progress": true,
+        "can_increment": true,
+        "can_decrement": true
+      },
+      "bonus": null
+    }
+  ]
+}
+```
+
+- `progress` не требует запросов к таблицам глав: `value`, `total`, `unit`,
+  `can_increment`/`can_decrement` вычисляются из строки трекинга и медиа.
+- `bonus` в списке **всегда `null`**: бонусные главы считаются обходом
+  `series_chapters`, и делать это на каждый элемент списка — N+1. Полный ряд
+  с бонусами отдаёт `PATCH`.
+- `total: null` — у типа нет известного общего числа (например, у игры без
+  времени прохождения); `has_progress: false` — у типа нет шагового прогресса
+  (фильмы, дорамы).
+
+## `PATCH /api/v1/tracking/{id}`
+
+Тело (все поля необязательные, но должно быть хотя бы одно):
+
+```json
+{"status": "completed", "rating": 9.5, "progress": 7}
+```
+
+| Поле | Смысл |
+| --- | --- |
+| `status` | ключ статуса; неизвестный → `422` |
+| `rating` | `0..=10`; вне диапазона → `422` |
+| `progress` | абсолютное значение, `>= 0` |
+| `increment` | дельта к текущему прогрессу; итог не уходит ниже нуля |
+| `bonus_increment` | шаг отдельного счётчика бонусных глав (`±1`); **должен быть единственным полем** |
+
+Правила сочетаний (нарушение → `422` с `fields`):
+
+- `progress` и `increment` взаимоисключающие;
+- `bonus_increment` не сочетается ни с чем: бонусные главы — отдельный
+  счётчик, остальные поля были бы молча проигнорированы;
+- `status` и `rating` сочетаются с `progress` или `increment`.
+
+Успех — `200 TrackingItem` (та же форма, что элемент списка, но `bonus` —
+объект):
+
+```json
+{"bonus": {"read": 2, "total": 5, "can_increment": true, "can_decrement": true}}
+```
+
+`404` — запись не существует или принадлежит другому пользователю. Сервер
+перечитывает запись после обновления: `update_entry` синхронизирует
+поэпизодный прогресс, и карточка должна показывать состояние БД.
+
+## `DELETE /api/v1/tracking/{id}`
+
+`204` без тела. `404` — записи нет или она чужая. Повторный `DELETE` даёт
+`404`. Запись удаляется из БД, счётчики `bootstrap` меняются.
+
+## Чего пока нет
+
+Медиа-карточка, эпизоды/главы, поиск, календарь, статистика, настройки,
+админка, jobs. CSRF-токена нет (`SameSite=Lax` + только GET/login/logout/
+tracking). Сессия фиксированная, 30 дней, без продления. Rate limit считается
+в памяти процесса, то есть умножается на число реплик.
+
+Эндпоинты, которые появятся дальше, описаны в
 `docs/research/ui-migration/BACKEND-CONTRACT.md` §9.2; их форма там —
 предложение, а не обещание.
