@@ -26,6 +26,8 @@ pub mod codes {
     pub const INVALID_JSON: &str = "invalid_json";
     /// The query string does not match the endpoint's parameters.
     pub const INVALID_QUERY: &str = "invalid_query";
+    /// A path segment has the wrong shape (for example, a non-numeric id).
+    pub const INVALID_PATH: &str = "invalid_path";
     /// `Content-Type: application/json` was not sent.
     pub const UNSUPPORTED_MEDIA_TYPE: &str = "unsupported_media_type";
     /// Over the per-IP limit; `Retry-After` carries the wait in seconds.
@@ -343,4 +345,102 @@ pub struct MediaCardMediaDto {
     pub mal_id: Option<i64>,
     pub shikimori_id: Option<i64>,
     pub seasons: Option<i32>,
+}
+
+/// `POST /api/v1/tracking` body: add a title that is already known locally
+/// (a media row or a search catalog entry) to the user's list.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddToTrackingRequest {
+    pub provider: String,
+    pub external_id: String,
+    pub media_type: String,
+    /// Tracking status key; defaults to `planned` when omitted.
+    #[serde(default)]
+    pub status: Option<String>,
+}
+
+/// One episode row of an anime's catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeDto {
+    pub episode_number: i32,
+    pub title_en: Option<String>,
+    pub title_ru: Option<String>,
+    pub title_jp: Option<String>,
+    pub air_date: Option<chrono::NaiveDate>,
+    pub duration_minutes: Option<i32>,
+    pub watched: bool,
+}
+
+/// `GET /api/v1/media/{provider}/{external_id}/episodes` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodesResponse {
+    pub items: Vec<EpisodeDto>,
+    /// Highest watched episode number (0 when nothing is watched).
+    pub watched: i32,
+    /// Number of episode rows returned.
+    pub total: usize,
+}
+
+/// `POST .../episodes/{n}/watched` body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetWatchedRequest {
+    pub watched: bool,
+}
+
+/// `POST .../episodes/{n}/watched` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpisodeToggleResponse {
+    pub episode: EpisodeDto,
+    /// Highest watched episode number after the toggle.
+    pub watched: i32,
+    /// Tracking entry progress after the sync; `None` when the title is not
+    /// tracked.
+    pub progress: Option<i32>,
+}
+
+/// One chapter row of a chapter-based title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterDto {
+    /// Storage key: positive for main chapters, negative for bonus rows.
+    pub chapter_number: i32,
+    pub volume: Option<i32>,
+    pub title_en: Option<String>,
+    pub title_ru: Option<String>,
+    pub release_date: Option<chrono::NaiveDate>,
+    pub read: bool,
+    /// Bonus rows are excluded from the read-progress denominator.
+    pub is_bonus: bool,
+    /// Original label of a bonus row (`49.5`), `None` for main rows.
+    pub label: Option<String>,
+    /// Display form of the number (`12`, `12.5`, `бонус 3`).
+    pub display: String,
+}
+
+/// `GET /api/v1/media/{provider}/{external_id}/chapters` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChaptersResponse {
+    pub items: Vec<ChapterDto>,
+    /// Highest main chapter number marked read (0 when nothing is read).
+    pub read: i32,
+    pub main_total: i32,
+    pub bonus_total: i32,
+    /// Tracking entry progress; `None` when the title is not tracked.
+    pub progress: Option<i32>,
+}
+
+/// `POST .../chapters/{n}/read` body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetReadRequest {
+    pub read: bool,
+}
+
+/// `POST .../chapters/{n}/read` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChapterToggleResponse {
+    pub chapter: ChapterDto,
+    /// Highest main chapter number marked read after the toggle.
+    pub read: i32,
+    /// Tracking entry progress after the sync; `None` when the title is not
+    /// tracked.
+    pub progress: Option<i32>,
 }

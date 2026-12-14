@@ -5,8 +5,10 @@
 только этот JSON.
 
 Реализовано: Phase 0 (`bootstrap`, `auth/login`, `auth/logout`, `me`), срез
-трекинга (`GET/PATCH/DELETE /tracking`), поиск (`GET /search`) и медиа-карточка
-(`GET /media/{provider}/{external_id}`).
+трекинга (`GET/POST/PATCH/DELETE /tracking`), поиск (`GET /search`),
+медиа-карточка (`GET /media/{provider}/{external_id}`) и её контент:
+эпизоды (`episodes`, `episodes/{n}/watched`) и главы (`chapters`,
+`chapters/{n}/read`).
 
 Реализация: `src/lib.rs` (`build_router`), `src/api/`, `crates/api-types/`.
 Тесты: `tests/api_phase0.rs`.
@@ -317,13 +319,110 @@ GET. Если ни строки, ни каталога нет — `404`.
 - Ошибки: `401`; `404`; `422` на отсутствующий/неизвестный `type`;
   `400 invalid_query`.
 
+## `POST /api/v1/tracking`
+
+Добавить в трекинг тайтл, который сервер уже знает локально (строка
+`media_items` или запись каталога поиска — тот же резолв, что у медиа-карточки).
+
+```json
+{"provider": "shikimori", "external_id": "20", "media_type": "anime", "status": "in_progress"}
+```
+
+- `provider`, `external_id`, `media_type` обязательны; `media_type` — ключ из 14;
+  `status` — ключ из 5, по умолчанию `planned`.
+- `201` — запись создана; `200` — тайтл уже был в списке, статус обновлён (та
+  же семантика, что у HTML-формы). Тело — `TrackingItem` (с посчитанным
+  `bonus`).
+- `404` — тайтла нет ни в `media_items`, ни в каталоге (живого резолва нет).
+- `422` с `fields` — пустые/неизвестные значения или `media_type` не совпадает
+  с типом сохранённого тайтла. Отсутствующие в теле поля ловит serde: тоже
+  `422 validation`, но без `fields`.
+- Для официальных источников ставится source-binding (иначе список глав будет
+  пуст); сетевой enrich/бэкфилл жанров в запрос не входит.
+- Ошибки: `400 invalid_json`, `401`.
+
+## `GET /api/v1/media/{provider}/{external_id}/episodes`
+
+Каталог эпизодов аниме (ключ хранения — MAL id, независимо от провайдера
+тайтла). Если строк в БД нет — одна синхронная попытка загрузки с Jikan, затем
+синтетические строки из `media.episodes`, как в HTML-drawer'е.
+
+```json
+{
+  "items": [
+    {"episode_number": 1, "title_en": "…", "title_ru": null, "title_jp": null,
+     "air_date": "2002-10-03", "duration_minutes": 23, "watched": true}
+  ],
+  "watched": 2,
+  "total": 220
+}
+```
+
+- `watched` — максимальный просмотренный номер (0 = ничего).
+- Ошибки: `401`; `400 invalid_path`.
+
+## `POST /api/v1/media/{provider}/{external_id}/episodes/{number}/watched`
+
+Тело: `{"watched": true}`. Bulk-fill как в HTML: `watched=true` для N отмечает
+`1..N`, `false` снимает `N..max`. После переключения `tracking_entries.progress`
+синхронизируется с максимальным просмотренным.
+
+Ответ `200`:
+
+```json
+{"episode": { …EpisodeDto… }, "watched": 2, "progress": 2}
+```
+
+- `progress` — прогресс записи трекинга после синхронизации; `null`, если тайтл
+  не отслеживается.
+- `422` с `fields.number` — номер не положительное целое; `404` — нет MAL id
+  (нет каталога эпизодов) или эпизод не найден; `401`.
+
+## `GET /api/v1/media/{provider}/{external_id}/chapters`
+
+Список глав тайтла с отметками чтения.
+
+```json
+{
+  "items": [
+    {"chapter_number": 100, "volume": 1, "title_en": "…", "title_ru": null,
+     "release_date": null, "read": true, "is_bonus": false, "label": null,
+     "display": "1"}
+  ],
+  "read": 1,
+  "main_total": 40,
+  "bonus_total": 3,
+  "progress": 1
+}
+```
+
+- `chapter_number` — ключ хранения (основные главы в шкале ×100: `100` = глава
+  1; бонусные строки имеют отрицательный ключ). `display` — готовая подпись
+  (`1`, `10.5`).
+- `read` — максимальная прочитанная основная глава (0 = ничего); бонусные
+  строки в знаменатель не входят.
+- `main_total`/`bonus_total` — число строк в списке; `progress` — прогресс
+  записи трекинга (`null`, если не отслеживается).
+- Ошибки: `401`.
+
+## `POST /api/v1/media/{provider}/{external_id}/chapters/{number}/read`
+
+Тело: `{"read": true}`; `number` — тот же `chapter_number`, что в списке
+(включая отрицательные ключи бонусных строк). Bulk-fill: `true` для N отмечает
+основные `<= N` (для бонусной строки — бонусные `<= N`), `false` снимает
+`N..max`. Прогресс трекинга синхронизируется с максимальной прочитанной главой.
+
+Ответ `200`: `{"chapter": { …ChapterDto… }, "read": 2, "progress": 2}`.
+`progress` — `null`, если тайтл не отслеживается.
+
+- `422` с `fields.number` — не целое; `404` — главы нет; `401`.
+
 ## Чего пока нет
 
-Эпизоды/главы и сезоны (списки и переключатели), добавление в трекинг через
-API, календарь, статистика, настройки, админка, job'ы. CSRF-токена нет
-(`SameSite=Lax` + только GET/login/logout/tracking). Сессия фиксированная,
-30 дней, без продления. Rate limit считается в памяти процесса, то есть
-умножается на число реплик.
+Сезоны TMDB (`seasons`), календарь, статистика, настройки, админка, job'ы.
+CSRF-токена нет (`SameSite=Lax` + только GET/login/logout/tracking).
+Сессия фиксированная, 30 дней, без продления. Rate limit считается в памяти
+процесса, то есть умножается на число реплик.
 
 Эндпоинты, которые появятся дальше, описаны в
 `docs/research/ui-migration/BACKEND-CONTRACT.md` §9.2; их форма там —

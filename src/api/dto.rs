@@ -5,14 +5,42 @@
 //! have.
 
 use mediatracker_api_types::{
-    BonusProgressDto, MediaCardMediaDto, MediaSlimDto, ProgressDto, SearchResultDto,
-    TrackingEntryDto, TrackingItemDto, UserDto,
+    BonusProgressDto, ChapterDto, EpisodeDto, MediaCardMediaDto, MediaSlimDto, ProgressDto,
+    SearchResultDto, TrackingEntryDto, TrackingItemDto, UserDto,
 };
 
 use crate::models::media_item::CreateMediaItem;
 use crate::models::tracking_entry::{TrackingEntry, TrackingEntryWithMedia};
 use crate::models::user::User;
 use crate::routes::progress::ProgressRow;
+use crate::services::chapters::StoredChapter;
+use crate::services::episodes::StoredEpisode;
+
+pub(crate) fn episode_dto(episode: &StoredEpisode) -> EpisodeDto {
+    EpisodeDto {
+        episode_number: episode.episode_number,
+        title_en: episode.title_en.clone(),
+        title_ru: episode.title_ru.clone(),
+        title_jp: episode.title_jp.clone(),
+        air_date: episode.air_date,
+        duration_minutes: episode.duration_minutes,
+        watched: episode.watched,
+    }
+}
+
+pub(crate) fn chapter_dto(chapter: &StoredChapter) -> ChapterDto {
+    ChapterDto {
+        chapter_number: chapter.chapter_number,
+        volume: chapter.volume,
+        title_en: chapter.title_en.clone(),
+        title_ru: chapter.title_ru.clone(),
+        release_date: chapter.release_date,
+        read: chapter.read,
+        is_bonus: chapter.is_bonus,
+        label: chapter.label.clone(),
+        display: chapter.formatted(),
+    }
+}
 
 pub(crate) fn tracking_entry_dto(entry: &TrackingEntry) -> TrackingEntryDto {
     TrackingEntryDto {

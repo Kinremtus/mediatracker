@@ -14,7 +14,9 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use mediatracker_api_types::{ApiError, TrackingListResponse, TrackingPatch, codes};
+use mediatracker_api_types::{
+    AddToTrackingRequest, ApiError, TrackingListResponse, TrackingPatch, codes,
+};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -85,6 +87,119 @@ pub async fn list(
         .map(|entry| dto::tracking_item(entry, None))
         .collect();
     Json(TrackingListResponse { items }).into_response()
+}
+
+/// `POST /api/v1/tracking` → `201` (new) or `200` (status changed) with the
+/// tracking item.
+///
+/// The body names the title, not the whole media payload: the row is resolved
+/// from local data (a `media_items` row or the search catalog entry, same as
+/// the media card) and `422` when the declared `media_type` disagrees with the
+/// stored one. Re-adding an already tracked title updates its status, which is
+/// what the HTML form does too — the status code tells the two cases apart.
+pub async fn create(
+    user: CurrentUser,
+    State(state): State<AppState>,
+    payload: Result<Json<AddToTrackingRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return error::json_rejection(rejection),
+    };
+
+    let mut fields = BTreeMap::new();
+    let provider = request.provider.trim();
+    let external_id = request.external_id.trim();
+    let media_type = request.media_type.trim();
+    if provider.is_empty() {
+        fields.insert("provider".to_string(), "Required".to_string());
+    }
+    if external_id.is_empty() {
+        fields.insert("external_id".to_string(), "Required".to_string());
+    }
+    if !crate::routes::tracking::manual_media_types().contains(&media_type) {
+        fields.insert(
+            "media_type".to_string(),
+            "Unknown media type key".to_string(),
+        );
+    }
+    let status = request.status.as_deref().unwrap_or("planned").trim();
+    if !crate::routes::tracking::all_status_keys().contains(&status) {
+        fields.insert(
+            "status".to_string(),
+            "Unknown status key; expected one of: in_progress, completed, planned, dropped, paused"
+                .to_string(),
+        );
+    }
+    if !fields.is_empty() {
+        return error::response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::with_fields(codes::VALIDATION, "Invalid fields", fields),
+        );
+    }
+
+    let item = match super::find_local_media(&state, provider, external_id).await {
+        Ok(Some(item)) => item,
+        Ok(None) => {
+            return error::response(
+                StatusCode::NOT_FOUND,
+                ApiError::new(codes::NOT_FOUND, "Media not found"),
+            );
+        }
+        Err(e) => return error::internal("api tracking: find media", e),
+    };
+    if item.media_type != media_type {
+        return field_error(
+            "media_type",
+            "Does not match the stored media type of this title",
+        );
+    }
+
+    let already_tracked = match state
+        .tracking
+        .find_entry_by_media(user.id, provider, external_id)
+        .await
+    {
+        Ok(found) => found.is_some(),
+        Err(e) => return error::internal("api tracking: check existing entry", e),
+    };
+
+    let entry = match state.tracking.add_to_list(user.id, &item, status).await {
+        Ok(entry) => entry,
+        Err(e) => return error::internal("api tracking: add to list", e),
+    };
+
+    // An official-source title is its own binding: without the source id row
+    // the chapter list would stay empty. Mirrors the HTML add handler; the
+    // network-side enrich stays out of the request path.
+    if crate::services::official_resolve::official_source_for_media_type(&item.media_type)
+        .contains(&item.provider.as_str())
+        && let Err(e) = crate::services::source_ids::set_source_id(
+            &state.db,
+            &item.provider,
+            &item.external_id,
+            &item.provider,
+            &item.external_id,
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "api tracking: official binding failed");
+    }
+
+    let entry_with_media = match state.tracking.get_entry_with_media(user.id, entry.id).await {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return error::internal("api tracking: reload created entry", "missing row"),
+        Err(e) => return error::internal("api tracking: reload created entry", e),
+    };
+    let row =
+        crate::routes::tracking::progress_row_with_bonus(&state, user.id, &entry_with_media).await;
+    let body = dto::tracking_item(&entry_with_media, Some((row.bonus_read, row.bonus_total)));
+    let status_code = if already_tracked {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    (status_code, Json(body)).into_response()
 }
 
 /// `PATCH /api/v1/tracking/{id}`.

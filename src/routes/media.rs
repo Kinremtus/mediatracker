@@ -610,7 +610,7 @@ const SYNTHETIC_EPISODE_CAP: i32 = 1000;
 /// - есть MAL id (ключ хранения эпизодов),
 /// - провайдер anime-family (та же allowlist, что `query_mal_id_allowed`),
 /// - n в диапазоне `1..=SYNTHETIC_EPISODE_CAP`.
-fn synthetic_episode_count(
+pub(crate) fn synthetic_episode_count(
     mal_id: Option<i64>,
     provider: &str,
     episodes: Option<i32>,
@@ -634,7 +634,7 @@ fn pick_mal_id(query_mal_id: Option<i64>, provider: &str, stored: Option<i64>) -
 }
 
 /// Определить MAL id для эпизодов аниме.
-async fn resolve_mal_id(
+pub(crate) async fn resolve_mal_id(
     query_mal_id: Option<i64>,
     provider: &str,
     external_id: &str,

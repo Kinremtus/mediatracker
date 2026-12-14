@@ -245,7 +245,10 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
         .route("/bootstrap", get(api::bootstrap::bootstrap))
         .route("/auth/logout", post(api::auth::logout))
         .route("/me", get(api::account::me))
-        .route("/tracking", get(api::tracking::list))
+        .route(
+            "/tracking",
+            get(api::tracking::list).post(api::tracking::create),
+        )
         .route(
             "/tracking/{id}",
             axum::routing::patch(api::tracking::patch).delete(api::tracking::delete),
@@ -253,6 +256,22 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
         .route(
             "/media/{provider}/{external_id}",
             get(api::media_card::media_card),
+        )
+        .route(
+            "/media/{provider}/{external_id}/episodes",
+            get(api::episodes::list),
+        )
+        .route(
+            "/media/{provider}/{external_id}/episodes/{number}/watched",
+            post(api::episodes::set_watched),
+        )
+        .route(
+            "/media/{provider}/{external_id}/chapters",
+            get(api::chapters::list),
+        )
+        .route(
+            "/media/{provider}/{external_id}/chapters/{number}/read",
+            post(api::chapters::set_read),
         )
         .route_layer(from_fn_with_state(state.clone(), api::api_auth_middleware));
 

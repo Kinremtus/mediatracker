@@ -22,7 +22,9 @@ use mediatracker::models::user::CreateUser;
 use mediatracker::services::auth::hash_token;
 use mediatracker::{RouterLimiters, build_router};
 use mediatracker_api_types::{
-    ApiErrorResponse, BootstrapResponse, LoginRequest, TrackingListResponse, UserResponse, codes,
+    ApiErrorResponse, BootstrapResponse, ChapterToggleResponse, ChaptersResponse,
+    EpisodeToggleResponse, EpisodesResponse, LoginRequest, TrackingItemDto, TrackingListResponse,
+    UserResponse, codes,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -1468,4 +1470,381 @@ async fn media_card_totals_a_chapter_type_from_the_stored_row() {
     assert_eq!(card.progress.unit, "гл.");
     assert!(card.progress.can_increment);
     assert!(!card.progress.can_decrement);
+}
+
+// ---------------------------------------------------------------------------
+// Add to tracking, episodes, chapters.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tracking_create_adds_a_local_title_and_upserts_the_status() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "tracking-create").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let mut anime = catalog_item("shikimori", "20", "anime", "Naruto");
+    anime.episodes = Some(220);
+    mediatracker::services::search_catalog::store(&ctx.pool, "anime", "naruto", &[anime])
+        .await
+        .expect("seed the catalog entry");
+    let app = router(&ctx);
+
+    let created = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking",
+                &serde_json::json!({
+                    "provider": "shikimori",
+                    "external_id": "20",
+                    "media_type": "anime",
+                    "status": "in_progress"
+                }),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let item: TrackingItemDto = created.json();
+    assert_eq!(item.entry.status, "in_progress");
+    assert_eq!(item.media.title, "Naruto");
+    assert_eq!(item.progress.total, Some(220));
+
+    // Re-adding an already tracked title updates the status (same as the HTML
+    // form) and answers 200 instead of 201.
+    let updated = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking",
+                &serde_json::json!({
+                    "provider": "shikimori",
+                    "external_id": "20",
+                    "media_type": "anime",
+                    "status": "completed"
+                }),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK);
+    assert_eq!(updated.json::<TrackingItemDto>().entry.status, "completed");
+
+    let list = send(&app, get_with_cookie("/api/v1/tracking", TOKEN)).await;
+    assert_eq!(list.json::<TrackingListResponse>().items.len(), 1);
+
+    let bootstrap = send(&app, get_with_cookie("/api/v1/bootstrap", TOKEN)).await;
+    let counts = bootstrap.json::<BootstrapResponse>().counts;
+    assert_eq!(counts.completed, 1);
+    assert_eq!(counts.in_progress, 0);
+}
+
+#[tokio::test]
+async fn tracking_create_validates_fields_and_rejects_unknown_or_mismatched_titles() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "tracking-create-bad").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    // Missing fields are rejected by serde before the handler runs: still 422
+    // with the envelope, but without a `fields` map.
+    let empty = send(
+        &app,
+        with_cookie(post_json("/api/v1/tracking", &serde_json::json!({})), TOKEN),
+    )
+    .await;
+    assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(empty.error().error.code, codes::VALIDATION);
+
+    // Blank or unknown values are named in `fields`.
+    let blank = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking",
+                &serde_json::json!({"provider": " ", "external_id": " ", "media_type": " "}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(blank.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let fields = blank.error().error.fields.expect("422 names the fields");
+    assert!(fields.contains_key("provider"));
+    assert!(fields.contains_key("external_id"));
+    assert!(fields.contains_key("media_type"));
+
+    let bad_status = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking",
+                &serde_json::json!({
+                    "provider": "shikimori", "external_id": "20",
+                    "media_type": "anime", "status": "watching"
+                }),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bad_status.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_status
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("status"))
+    );
+
+    let unknown = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking",
+                &serde_json::json!({
+                    "provider": "shikimori", "external_id": "404",
+                    "media_type": "anime"
+                }),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+
+    let items = vec![catalog_item("shikimori", "21", "manga", "Wrong Type")];
+    mediatracker::services::search_catalog::store(&ctx.pool, "manga", "wrong", &items)
+        .await
+        .expect("seed the manga catalog entry");
+    let mismatch = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking",
+                &serde_json::json!({
+                    "provider": "shikimori", "external_id": "21",
+                    "media_type": "anime"
+                }),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(mismatch.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        mismatch
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("media_type"))
+    );
+}
+
+#[tokio::test]
+async fn chapters_list_and_read_toggle_follows_bulk_fill_and_syncs_progress() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "chapters").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let media = seed_media(&ctx, "manual", "manga-1", "manga", "Test Manga", Some(2)).await;
+    seed_entry(&ctx, user_id, media, "in_progress", 0).await;
+    sqlx::query(
+        "INSERT INTO series_chapters (provider, external_id, chapter_number, title_en) \
+         VALUES ('manual', 'manga-1', 100, 'First'), ('manual', 'manga-1', 200, 'Second')",
+    )
+    .execute(&ctx.pool)
+    .await
+    .expect("seed chapter rows");
+    let app = router(&ctx);
+
+    let list = send(
+        &app,
+        get_with_cookie("/api/v1/media/manual/manga-1/chapters", TOKEN),
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK);
+    let body: ChaptersResponse = list.json();
+    assert_eq!(body.items.len(), 2);
+    assert_eq!(body.main_total, 2);
+    assert_eq!(body.bonus_total, 0);
+    assert_eq!(body.read, 0);
+    assert_eq!(body.progress, Some(0));
+    assert_eq!(body.items[0].display, "1");
+    assert_eq!(body.items[1].chapter_number, 200);
+    assert_eq!(body.items[1].display, "2");
+    assert!(!body.items[1].read);
+
+    let marked = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/manual/manga-1/chapters/200/read",
+                &serde_json::json!({"read": true}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(marked.status, StatusCode::OK);
+    let toggle: ChapterToggleResponse = marked.json();
+    assert!(toggle.chapter.read);
+    assert_eq!(toggle.read, 2);
+    assert_eq!(toggle.progress, Some(2));
+
+    // Bulk fill: reading chapter 2 marks chapter 1 too.
+    let after = send(
+        &app,
+        get_with_cookie("/api/v1/media/manual/manga-1/chapters", TOKEN),
+    )
+    .await;
+    let body: ChaptersResponse = after.json();
+    assert!(body.items[0].read && body.items[1].read);
+    assert_eq!(body.read, 2);
+    assert_eq!(body.progress, Some(2));
+
+    // Unreading chapter 1 clears everything at or above it.
+    let cleared = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/manual/manga-1/chapters/100/read",
+                &serde_json::json!({"read": false}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    let toggle: ChapterToggleResponse = cleared.json();
+    assert!(!toggle.chapter.read);
+    assert_eq!(toggle.read, 0);
+    assert_eq!(toggle.progress, Some(0));
+
+    let missing = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/manual/manga-1/chapters/nope/read",
+                &serde_json::json!({"read": true}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        missing
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("number"))
+    );
+}
+
+#[tokio::test]
+async fn episodes_list_and_watched_toggle_sync_progress() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "episodes").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let media = seed_media(&ctx, "mal", "20", "anime", "Ep Anime", Some(3)).await;
+    seed_entry(&ctx, user_id, media, "in_progress", 0).await;
+    mediatracker::services::episodes::store_synthetic_episodes(&ctx.pool, 20, 3)
+        .await
+        .expect("seed synthetic episodes");
+    let app = router(&ctx);
+
+    let list = send(
+        &app,
+        get_with_cookie("/api/v1/media/mal/20/episodes", TOKEN),
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK);
+    let body: EpisodesResponse = list.json();
+    assert_eq!(body.items.len(), 3);
+    assert_eq!(body.total, 3);
+    assert_eq!(body.watched, 0);
+    assert_eq!(body.items[0].episode_number, 1);
+    assert!(!body.items[0].watched);
+
+    let marked = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/mal/20/episodes/2/watched",
+                &serde_json::json!({"watched": true}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(marked.status, StatusCode::OK);
+    let toggle: EpisodeToggleResponse = marked.json();
+    assert_eq!(toggle.episode.episode_number, 2);
+    assert!(toggle.episode.watched);
+    assert_eq!(toggle.watched, 2);
+    assert_eq!(toggle.progress, Some(2));
+
+    let after = send(
+        &app,
+        get_with_cookie("/api/v1/media/mal/20/episodes", TOKEN),
+    )
+    .await;
+    let body: EpisodesResponse = after.json();
+    assert_eq!(body.watched, 2);
+    // Watching episode 2 bulk-fills 1..2, same as the HTML drawer.
+    assert!(body.items[0].watched);
+    assert!(body.items[1].watched);
+    assert!(!body.items[2].watched);
+
+    // Unwatching episode 1 clears 1..max.
+    let cleared = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/mal/20/episodes/1/watched",
+                &serde_json::json!({"watched": false}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    let toggle: EpisodeToggleResponse = cleared.json();
+    assert_eq!(toggle.watched, 0);
+    assert_eq!(toggle.progress, Some(0));
+
+    let bad_number = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/mal/20/episodes/0/watched",
+                &serde_json::json!({"watched": true}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bad_number.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_number
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("number"))
+    );
+
+    let no_catalog = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/manual/nope/episodes/1/watched",
+                &serde_json::json!({"watched": true}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(no_catalog.status, StatusCode::NOT_FOUND);
 }

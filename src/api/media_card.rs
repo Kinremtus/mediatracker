@@ -19,7 +19,6 @@ use serde::Deserialize;
 use super::{dto, error};
 use crate::app_state::AppState;
 use crate::middleware::CurrentUser;
-use crate::models::media_item::CreateMediaItem;
 use crate::routes::progress::ProgressRow;
 
 #[derive(Debug, Deserialize)]
@@ -64,25 +63,13 @@ pub async fn media_card(
         );
     }
 
-    let item = match state
-        .tracking
-        .find_media_item(&provider, &external_id)
-        .await
-    {
-        Ok(Some(item)) => CreateMediaItem::from(item),
+    let item = match super::find_local_media(&state, &provider, &external_id).await {
+        Ok(Some(item)) => item,
         Ok(None) => {
-            match crate::services::search_catalog::find_item(&state.db, &provider, &external_id)
-                .await
-            {
-                Ok(Some(item)) => item,
-                Ok(None) => {
-                    return error::response(
-                        StatusCode::NOT_FOUND,
-                        ApiError::new(codes::NOT_FOUND, "Media not found"),
-                    );
-                }
-                Err(e) => return error::internal("api media: catalog lookup", e),
-            }
+            return error::response(
+                StatusCode::NOT_FOUND,
+                ApiError::new(codes::NOT_FOUND, "Media not found"),
+            );
         }
         Err(e) => return error::internal("api media: find item", e),
     };

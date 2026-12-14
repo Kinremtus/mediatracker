@@ -8,7 +8,9 @@
 pub mod account;
 pub mod auth;
 pub mod bootstrap;
+pub mod chapters;
 mod dto;
+pub mod episodes;
 mod error;
 pub mod media_card;
 pub(crate) mod rate_limit;
@@ -23,6 +25,25 @@ use axum::response::Response;
 
 use crate::app_state::AppState;
 use crate::middleware::CurrentUser;
+use crate::models::media_item::CreateMediaItem;
+
+/// Resolve a title from local data only: a `media_items` row (tracked or
+/// merely seen) first, then the search catalog entry. `None` means the server
+/// has never seen this title; callers decide between 404 and a live resolve.
+pub(crate) async fn find_local_media(
+    state: &AppState,
+    provider: &str,
+    external_id: &str,
+) -> Result<Option<CreateMediaItem>, anyhow::Error> {
+    if let Some(item) = state
+        .tracking
+        .find_media_item(provider, external_id)
+        .await?
+    {
+        return Ok(Some(CreateMediaItem::from(item)));
+    }
+    Ok(crate::services::search_catalog::find_item(&state.db, provider, external_id).await?)
+}
 
 /// Authenticate `/api/v1` requests with the same `session_id` cookie the HTML
 /// pages use, but reject with `401` JSON instead of redirecting to `/login`.
