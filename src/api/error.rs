@@ -47,7 +47,7 @@ pub fn json_rejection(rejection: JsonRejection) -> Response {
     let status = rejection.status();
     let code = match status {
         StatusCode::UNSUPPORTED_MEDIA_TYPE => codes::UNSUPPORTED_MEDIA_TYPE,
-        StatusCode::UNPROCESSABLE_ENTITY => codes::VALIDATION_FAILED,
+        StatusCode::UNPROCESSABLE_ENTITY => codes::VALIDATION,
         _ => codes::INVALID_JSON,
     };
     response(status, ApiError::new(code, rejection.body_text()))

@@ -4,7 +4,7 @@
 //! HTML templates use, so the client can never see a list the pages do not
 //! have.
 
-use mediatracker_api_types::{MediaTypeDto, StatusDto, UserDto};
+use mediatracker_api_types::UserDto;
 
 use crate::models::user::User;
 
@@ -18,24 +18,19 @@ pub(crate) fn user_dto(user: &User) -> UserDto {
     }
 }
 
-pub(crate) fn media_type_dtos() -> Vec<MediaTypeDto> {
-    crate::routes::tracking::all_media_type_items()
+/// Media type keys in the order the pages render them.
+pub(crate) fn media_type_keys() -> Vec<String> {
+    crate::routes::tracking::manual_media_types()
         .into_iter()
-        .map(|item| MediaTypeDto {
-            key: item.key,
-            icon: item.icon,
-            label: item.label,
-        })
+        .map(str::to_string)
         .collect()
 }
 
-pub(crate) fn status_dtos() -> Vec<StatusDto> {
-    crate::routes::tracking::all_status_items()
-        .into_iter()
-        .map(|(key, label)| StatusDto {
-            key: key.to_string(),
-            label,
-        })
+/// Tracking status keys in the order the pages render them.
+pub(crate) fn status_keys() -> Vec<String> {
+    crate::routes::tracking::all_status_keys()
+        .iter()
+        .map(|key| (*key).to_string())
         .collect()
 }
 

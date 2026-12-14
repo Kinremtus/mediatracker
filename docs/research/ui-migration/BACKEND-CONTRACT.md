@@ -1,5 +1,10 @@
 # MediaTracker: backend/client contract для не-HTML клиента (canvas/WASM SPA)
 
+> **Актуально на Phase 0 (2026-12-14).** Часть выводов ниже устарела: `build_router`
+> теперь есть (`src/lib.rs`), и `/api/v1` реализован — `bootstrap`, `auth/login`,
+> `auth/logout`, `me`. Действующий JSON-контракт: `docs/API-V1-CONTRACT.md`.
+> Этот документ остаётся аудитом HTML-поверхности и планом Phase 1 (§9.2).
+
 Репозиторий: `/home/Kinremtus/mediatracker` (Axum 0.8.9, SQLx 0.8, PostgreSQL 17, Askama 0.16, HTMX + Alpine).
 Задача: описать, что сервер отдаёт сегодня, и что нужно, чтобы тот же Axum обслуживал canvas-клиент (вариант: WASM SPA, same-origin).
 

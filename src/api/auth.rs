@@ -59,7 +59,7 @@ pub async fn login(
         return error::response(
             StatusCode::UNPROCESSABLE_ENTITY,
             ApiError::with_fields(
-                codes::VALIDATION_FAILED,
+                codes::VALIDATION,
                 "Username and password are required",
                 fields,
             ),

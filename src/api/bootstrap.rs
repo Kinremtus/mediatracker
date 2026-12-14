@@ -28,8 +28,8 @@ pub async fn bootstrap(user: CurrentUser, State(state): State<AppState>) -> Resp
             planned: counts.planned,
             dropped: counts.dropped,
         },
-        media_types: dto::media_type_dtos(),
-        statuses: dto::status_dtos(),
+        media_types: dto::media_type_keys(),
+        statuses: dto::status_keys(),
         features: FeaturesDto {
             admin: dto::is_admin(&user.role),
             telegram: state.telegram.is_configured(),

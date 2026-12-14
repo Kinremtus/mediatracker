@@ -214,24 +214,42 @@ async fn bootstrap_returns_the_user_registries_and_counts() {
     assert_eq!(body.counts.completed, 0);
     assert_eq!(body.counts.planned, 0);
     assert_eq!(body.counts.dropped, 0);
-    // Registry comes from the same lists the HTML pages render.
-    assert_eq!(body.media_types.len(), 14);
-    assert!(
-        body.media_types
-            .iter()
-            .any(|item| item.key == "anime" && item.label == "Аниме")
+    // Registry comes from the same lists the HTML pages render: plain keys, in
+    // the order the pages show them.
+    assert_eq!(
+        body.media_types,
+        vec![
+            "anime",
+            "manga",
+            "manhwa",
+            "manhua",
+            "novel",
+            "comic",
+            "other-comics",
+            "movie",
+            "series",
+            "dramas",
+            "cartoons",
+            "animated-movies",
+            "game",
+            "book",
+        ]
     );
-    assert_eq!(body.statuses.len(), 5);
-    assert!(
-        body.statuses
-            .iter()
-            .any(|item| item.key == "paused" && item.label == "Приостановлено")
+    assert_eq!(
+        body.statuses,
+        vec!["in_progress", "completed", "planned", "dropped", "paused"]
     );
     assert!(!body.features.admin);
     assert!(
         !body.features.telegram,
         "no bot token is configured in tests"
     );
+
+    // The same body must still parse as the struct the client ships; an unset
+    // `default_search_type` is omitted, so the client's `default` applies.
+    let parsed: client_contract::Bootstrap = reply.json();
+    assert_eq!(parsed.user.default_search_type, "");
+    assert_eq!(parsed.media_types.len(), 14);
 }
 
 #[tokio::test]
@@ -376,7 +394,7 @@ async fn login_rejects_blank_credentials_with_field_errors() {
 
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
     let error = reply.error().error;
-    assert_eq!(error.code, codes::VALIDATION_FAILED);
+    assert_eq!(error.code, codes::VALIDATION);
     let fields = error.fields.expect("422 must name the offending fields");
     assert!(fields.contains_key("username"), "got {fields:?}");
     assert!(fields.contains_key("password"), "got {fields:?}");
@@ -397,7 +415,7 @@ async fn login_rejects_a_body_that_does_not_match_the_shape() {
     .await;
 
     assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(reply.error().error.code, codes::VALIDATION_FAILED);
+    assert_eq!(reply.error().error.code, codes::VALIDATION);
 }
 
 #[tokio::test]
@@ -530,4 +548,88 @@ async fn api_login_is_rate_limited_with_retry_after() {
     );
     assert_eq!(second.content_type(), "application/json");
     assert_eq!(second.error().error.code, codes::RATE_LIMITED);
+}
+
+#[tokio::test]
+async fn bootstrap_matches_the_client_phase0_shape() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "client-shape-user").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    sqlx::query("UPDATE users SET default_search_type = 'movie' WHERE id = $1")
+        .bind(user_id)
+        .execute(&ctx.pool)
+        .await
+        .expect("set the header search type");
+
+    let reply = send(&router(&ctx), get_with_cookie("/api/v1/bootstrap", TOKEN)).await;
+
+    assert_eq!(reply.status, StatusCode::OK);
+    let parsed: client_contract::Bootstrap = reply.json();
+    assert_eq!(parsed.user.username, "client-shape-user");
+    assert_eq!(parsed.user.default_search_type, "movie");
+    assert_eq!(parsed.user.role, "user");
+    assert_eq!(
+        parsed.user.email.as_deref(),
+        Some("client-shape-user@example.com")
+    );
+    assert!(!parsed.user.id.is_empty());
+    assert_eq!(parsed.counts.in_progress, 0);
+    assert_eq!(parsed.counts.completed, 0);
+    assert_eq!(parsed.counts.planned, 0);
+    assert_eq!(parsed.counts.dropped, 0);
+    assert!(parsed.media_types.contains(&"anime".to_string()));
+    assert!(parsed.statuses.iter().any(|status| status == "paused"));
+    assert!(!parsed.features.admin);
+    assert!(!parsed.features.telegram);
+}
+
+/// Mirror of the Phase 0 response structs the client keeps in
+/// `mediatracker-ui/client/ui/src/api.rs` (commit `e1ed187`).
+///
+/// The two repositories share the JSON contract, not a crate: the client is
+/// proprietary, this one is AGPL, so neither may link the other. Duplicating
+/// the shape here is the only way this test can prove the client still parses
+/// what the server sends — if a field changes type or disappears, it fails
+/// here before the client does.
+mod client_contract {
+    #[derive(serde::Deserialize)]
+    pub struct Bootstrap {
+        pub user: User,
+        pub counts: Counts,
+        pub media_types: Vec<String>,
+        pub statuses: Vec<String>,
+        pub features: Features,
+    }
+
+    #[derive(serde::Deserialize)]
+    pub struct User {
+        pub id: String,
+        pub username: String,
+        #[serde(default)]
+        pub email: Option<String>,
+        #[serde(default)]
+        pub role: String,
+        #[serde(default)]
+        pub default_search_type: String,
+    }
+
+    #[derive(serde::Deserialize)]
+    pub struct Counts {
+        #[serde(default)]
+        pub in_progress: i64,
+        #[serde(default)]
+        pub completed: i64,
+        #[serde(default)]
+        pub planned: i64,
+        #[serde(default)]
+        pub dropped: i64,
+    }
+
+    #[derive(serde::Deserialize)]
+    pub struct Features {
+        #[serde(default)]
+        pub admin: bool,
+        #[serde(default)]
+        pub telegram: bool,
+    }
 }

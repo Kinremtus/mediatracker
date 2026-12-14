@@ -156,13 +156,10 @@ pub struct ManualAddForm {
 /// Статусы трекинга (migrations/004_status_rename.sql).
 const MANUAL_STATUSES: &[&str] = &["in_progress", "completed", "planned", "dropped", "paused"];
 
-/// Тот же список статусов с подписями, что рендерит ручная форма, — для
+/// Тот же список статусов, что рендерит ручная форма, — для
 /// `/api/v1/bootstrap`, чтобы клиент не держал вторую копию реестра.
-pub(crate) fn all_status_items() -> Vec<(&'static str, String)> {
+pub(crate) fn all_status_keys() -> &'static [&'static str] {
     MANUAL_STATUSES
-        .iter()
-        .map(|status| (*status, get_status_label(status)))
-        .collect()
 }
 
 /// Поле метрики ручной формы: имя input'а, подпись и типы медиа,

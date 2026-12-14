@@ -20,7 +20,7 @@ pub mod codes {
     /// Wrong username or password. The message never says which one.
     pub const INVALID_CREDENTIALS: &str = "invalid_credentials";
     /// Fields failed validation; `fields` names the offending ones.
-    pub const VALIDATION_FAILED: &str = "validation_failed";
+    pub const VALIDATION: &str = "validation";
     /// The body could not be parsed as the declared JSON shape.
     pub const INVALID_JSON: &str = "invalid_json";
     /// `Content-Type: application/json` was not sent.
@@ -87,7 +87,9 @@ pub struct UserDto {
     pub email: String,
     /// `user`, `admin` or `moderator`.
     pub role: String,
-    /// Media type preselected in the search selector, `null` when unset.
+    /// Media type preselected in the search selector; the field is absent when
+    /// the user has never picked one, so a client must default it itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_search_type: Option<String>,
 }
 
@@ -100,21 +102,6 @@ pub struct StatusCountsDto {
     pub dropped: i32,
 }
 
-/// One entry of the media-type registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MediaTypeDto {
-    pub key: String,
-    pub icon: String,
-    pub label: String,
-}
-
-/// One entry of the tracking-status registry.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StatusDto {
-    pub key: String,
-    pub label: String,
-}
-
 /// What the server can actually do, so the client can hide dead controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeaturesDto {
@@ -125,12 +112,18 @@ pub struct FeaturesDto {
 }
 
 /// `GET /api/v1/bootstrap`: everything a first paint needs, in one round trip.
+///
+/// The two registries are plain key lists in the order the pages render them.
+/// Icons and Russian labels stay server-side: the client is a canvas UI with
+/// its own presentation, and a key is the stable part of the contract.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapResponse {
     pub user: UserDto,
     pub counts: StatusCountsDto,
-    pub media_types: Vec<MediaTypeDto>,
-    pub statuses: Vec<StatusDto>,
+    /// Every media type key, in registry order (`anime` first).
+    pub media_types: Vec<String>,
+    /// Every tracking status key, in registry order (`in_progress` first).
+    pub statuses: Vec<String>,
     pub features: FeaturesDto,
 }
 
