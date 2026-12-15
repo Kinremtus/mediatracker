@@ -32,6 +32,8 @@ pub mod codes {
     pub const CONFLICT: &str = "conflict";
     /// A third-party service (TMDB, Telegram, ...) failed to answer.
     pub const UPSTREAM_ERROR: &str = "upstream_error";
+    /// The account is authenticated but its role may not call this endpoint.
+    pub const FORBIDDEN: &str = "forbidden";
     /// `Content-Type: application/json` was not sent.
     pub const UNSUPPORTED_MEDIA_TYPE: &str = "unsupported_media_type";
     /// Over the per-IP limit; `Retry-After` carries the wait in seconds.
@@ -687,4 +689,62 @@ pub struct TmdbEpisodeToggleResponse {
     pub watched: i32,
     /// Tracking entry progress after the sync; `None` when not tracked.
     pub progress: Option<i32>,
+}
+
+/// One source binding shown in the admin chapter panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminBindingDto {
+    pub source: String,
+    pub source_id: String,
+}
+
+/// One row of `GET /api/v1/admin/items`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminItemDto {
+    pub provider: String,
+    pub external_id: String,
+    pub title: String,
+    pub media_type: String,
+    pub chapters: Option<i32>,
+    pub chapters_manual: bool,
+    pub source_label: Option<String>,
+    pub bindings: Vec<AdminBindingDto>,
+}
+
+/// `GET /api/v1/admin/items?q=` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminItemsResponse {
+    pub items: Vec<AdminItemDto>,
+}
+
+/// `POST /api/v1/admin/chapters/manual` body: pin a manual chapter count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminManualChaptersRequest {
+    pub provider: String,
+    pub external_id: String,
+    pub chapters: i32,
+}
+
+/// `POST /api/v1/admin/chapters/reset` and `.../refresh` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminItemRequest {
+    pub provider: String,
+    pub external_id: String,
+}
+
+/// `POST /api/v1/admin/chapters/bind` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminBindRequest {
+    pub provider: String,
+    pub external_id: String,
+    pub source: String,
+    pub source_id: String,
+}
+
+/// `POST /api/v1/admin/chapters/unbind` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminUnbindRequest {
+    pub provider: String,
+    pub external_id: String,
+    pub source: String,
 }

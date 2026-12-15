@@ -246,6 +246,15 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
         .route("/auth/logout", post(api::auth::logout))
         .route("/me", get(api::account::me))
         .route("/calendar", get(api::calendar::calendar))
+        .route("/admin/items", get(api::admin::items))
+        .route("/admin/chapters/manual", post(api::admin::manual_chapters))
+        .route("/admin/chapters/reset", post(api::admin::reset_chapters))
+        .route("/admin/chapters/bind", post(api::admin::bind))
+        .route("/admin/chapters/unbind", post(api::admin::unbind))
+        .route(
+            "/admin/chapters/refresh",
+            post(api::admin::refresh_chapters),
+        )
         .route("/stats", get(api::stats::stats))
         .route(
             "/settings",

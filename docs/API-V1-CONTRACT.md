@@ -47,6 +47,7 @@
 | 401 | `invalid_credentials` | неверная пара логин/пароль (не говорит, что именно) |
 | 404 | `not_found` | неизвестный путь под `/api/v1` |
 | 409 | `conflict` | ручной тайтл с таким названием и типом уже есть |
+| 403 | `forbidden` | роль не `admin`/`moderator` (админ-ручки) |
 | 415 | `unsupported_media_type` | не `application/json` |
 | 422 | `validation` | поля пустые или тело не совпало со схемой |
 | 429 | `rate_limited` | превышен лимит; заголовок `Retry-After` в секундах |
@@ -601,8 +602,8 @@ playtime_hours?}`.
 
 ## `POST /api/v1/media/tmdb/{external_id}/seasons/{season}/episodes/{episode}/watched`
 
-Тело: `{"watched": bool}`. `watched: true` для эпизода N отмечает только его;
-`false` снимает `N..max` сезона (та же bulk-семантика, что у drawer'а).
+Тело: `{"watched": bool}`. Bulk-fill, как у HTML-drawer'а и MAL-эпизодов:
+`watched: true` для эпизода N отмечает `1..N` сезона; `false` снимает `N..max`.
 
 Ответ `200`: `{"episode": {…TmdbEpisode…}, "season": {…Season…}, "watched":
 2, "progress": 2}`.
@@ -610,9 +611,50 @@ playtime_hours?}`.
 - `422 fields.episode` — эпизод не положительное целое; `404` — эпизода нет;
   `401`.
 
+## `GET /api/v1/admin/items?q=`
+
+Поиск глав-совместимых тайтлов (`manga`, `manhwa`, `manhua`, `novel`,
+`other-comics`, `comic`) по названию (до 20, новые сверху). Только роль
+`admin`/`moderator`, иначе `403 forbidden`. `q` обязателен и непустой (`422
+fields.q`).
+
+```json
+{"items": [{"provider": "manual", "external_id": "manga-adm", "title": "Admin Manga",
+            "media_type": "manga", "chapters": 12, "chapters_manual": true,
+            "source_label": "manual", "bindings": [{"source": "mangadex", "source_id": "…"}]}]}
+```
+
+## `POST /api/v1/admin/chapters/manual`
+
+Тело: `{provider, external_id, chapters}` (`chapters >= 0`). Ручной счёт глав
+(ground truth). `204`; `404` — тайтла нет; `422 fields`; `403 forbidden`.
+
+## `POST /api/v1/admin/chapters/reset`
+
+Тело: `{provider, external_id}`. Снять ручной счёт (подтянет авто). `204`;
+`404`; `422`; `403`.
+
+## `POST /api/v1/admin/chapters/bind`
+
+Тело: `{provider, external_id, source, source_id}`. `source` — известный
+источник (`mangadex`, …), `source_id` непустой; после привязки синхронно
+обогащает счёт глав из источника. `204`; `422 fields.source`/`fields.source_id`;
+`404`; `403`.
+
+## `POST /api/v1/admin/chapters/unbind`
+
+Тело: `{provider, external_id, source}`. `204`; `404` — привязки нет; `422`;
+`403`.
+
+## `POST /api/v1/admin/chapters/refresh`
+
+Тело: `{provider, external_id}`. Синхронно пересчитывает счёт глав и
+официальные метаданные. `204`; `404`; `422`; `403`.
+
 ## Чего пока нет
 
-Админка (`admin/*`, `jobs/{id}`), `additions` для игр, хостинг SPA-бандла.
+Админ-джобы (`refresh-details`, `enrich-chapters`, `jobs/{id}`), `additions`
+для игр, хостинг SPA-бандла.
 CSRF-токена нет (`SameSite=Lax` + только GET/login/logout/tracking).
 Сессия фиксированная, 30 дней, без продления. Rate limit считается в памяти
 процесса, то есть умножается на число реплик.

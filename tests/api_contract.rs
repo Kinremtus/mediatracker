@@ -22,10 +22,11 @@ use mediatracker::models::user::CreateUser;
 use mediatracker::services::auth::hash_token;
 use mediatracker::{RouterLimiters, build_router};
 use mediatracker_api_types::{
-    ApiErrorResponse, BootstrapResponse, CalendarResponse, ChapterToggleResponse, ChaptersResponse,
-    EpisodeToggleResponse, EpisodesResponse, LoginRequest, SeasonEpisodesResponse,
-    SeasonToggleResponse, SettingsResponse, StatsResponse, TelegramTestResponse,
-    TmdbEpisodeToggleResponse, TrackingItemDto, TrackingListResponse, UserResponse, codes,
+    AdminItemsResponse, ApiErrorResponse, BootstrapResponse, CalendarResponse,
+    ChapterToggleResponse, ChaptersResponse, EpisodeToggleResponse, EpisodesResponse, LoginRequest,
+    SeasonEpisodesResponse, SeasonToggleResponse, SettingsResponse, StatsResponse,
+    TelegramTestResponse, TmdbEpisodeToggleResponse, TrackingItemDto, TrackingListResponse,
+    UserResponse, codes,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -2697,4 +2698,248 @@ async fn tmdb_season_and_episode_toggles_sync_progress() {
     assert_eq!(toggle.season.watched_count, 1);
     assert_eq!(toggle.watched, 1);
     assert_eq!(toggle.progress, Some(1));
+}
+
+// ---------------------------------------------------------------------------
+// Contract correction: TMDB episode watched=true bulk-fills, admin panel.
+// ---------------------------------------------------------------------------
+
+fn tmdb_episode(
+    number: i32,
+    name: &str,
+) -> mediatracker::services::external::tmdb::TmdbEpisodeInfo {
+    mediatracker::services::external::tmdb::TmdbEpisodeInfo {
+        episode_number: number,
+        name: Some(name.to_string()),
+        overview: None,
+        still_path: None,
+        air_date: None,
+        runtime: Some(50),
+    }
+}
+
+#[tokio::test]
+async fn tmdb_episode_watched_true_bulk_fills_up_to_n() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "tmdb-bulk").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let media = seed_media(&ctx, "tmdb", "1399", "series", "Bulk Show", Some(3)).await;
+    seed_entry(&ctx, user_id, media, "in_progress", 0).await;
+    mediatracker::services::tmdb_episodes::store_episodes(
+        &ctx.pool,
+        "1399",
+        1,
+        &[
+            tmdb_episode(1, "One"),
+            tmdb_episode(2, "Two"),
+            tmdb_episode(3, "Three"),
+        ],
+    )
+    .await
+    .expect("seed tmdb episodes");
+    let app = router(&ctx);
+
+    // watched=true for episode 2 marks episodes 1..2, not only episode 2.
+    let reply = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/tmdb/1399/seasons/1/episodes/2/watched",
+                &serde_json::json!({"watched": true}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let toggle: TmdbEpisodeToggleResponse = reply.json();
+    assert!(toggle.episode.watched);
+    assert_eq!(toggle.season.watched_count, 2);
+    assert_eq!(toggle.watched, 2);
+    assert_eq!(toggle.progress, Some(2));
+
+    let episodes = send(
+        &app,
+        get_with_cookie("/api/v1/media/tmdb/1399/seasons/1/episodes", TOKEN),
+    )
+    .await;
+    let body: SeasonEpisodesResponse = episodes.json();
+    assert!(
+        body.items[0].watched,
+        "episode 1 is filled by the bulk rule"
+    );
+    assert!(body.items[1].watched);
+    assert!(!body.items[2].watched);
+}
+
+async fn promote_admin(ctx: &common::TestContext, user_id: uuid::Uuid) {
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(user_id)
+        .execute(&ctx.pool)
+        .await
+        .expect("promote to admin");
+}
+
+#[tokio::test]
+async fn admin_endpoints_require_an_admin_role() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "plain-user").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    let list = send(&app, get_with_cookie("/api/v1/admin/items?q=x", TOKEN)).await;
+    assert_eq!(list.status, StatusCode::FORBIDDEN);
+    assert_eq!(list.error().error.code, codes::FORBIDDEN);
+
+    let manual = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/chapters/manual",
+                &serde_json::json!({"provider": "manual", "external_id": "x", "chapters": 1}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(manual.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_items_search_and_chapter_actions() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "admin-panel").await;
+    promote_admin(&ctx, user_id).await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let _media = seed_media(&ctx, "manual", "manga-adm", "manga", "Admin Manga", Some(5)).await;
+    let app = router(&ctx);
+
+    let list = send(&app, get_with_cookie("/api/v1/admin/items?q=Admin", TOKEN)).await;
+    assert_eq!(list.status, StatusCode::OK);
+    let body: AdminItemsResponse = list.json();
+    assert_eq!(body.items.len(), 1);
+    let item = &body.items[0];
+    assert_eq!(item.provider, "manual");
+    assert_eq!(item.external_id, "manga-adm");
+    assert_eq!(item.media_type, "manga");
+    assert_eq!(item.chapters, Some(5));
+    assert!(!item.chapters_manual);
+    assert!(item.bindings.is_empty());
+
+    let manual = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/chapters/manual",
+                &serde_json::json!({"provider": "manual", "external_id": "manga-adm", "chapters": 12}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(manual.status, StatusCode::NO_CONTENT);
+    let list = send(&app, get_with_cookie("/api/v1/admin/items?q=Admin", TOKEN)).await;
+    let body: AdminItemsResponse = list.json();
+    assert_eq!(body.items[0].chapters, Some(12));
+    assert!(body.items[0].chapters_manual);
+
+    let reset = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/chapters/reset",
+                &serde_json::json!({"provider": "manual", "external_id": "manga-adm"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+    let list = send(&app, get_with_cookie("/api/v1/admin/items?q=Admin", TOKEN)).await;
+    let body: AdminItemsResponse = list.json();
+    assert!(!body.items[0].chapters_manual);
+
+    // Bindings are seeded through the service so the test never calls a provider.
+    mediatracker::services::source_ids::set_source_id(
+        &ctx.pool,
+        "manual",
+        "manga-adm",
+        "mangadex",
+        "abc123",
+    )
+    .await
+    .expect("seed a source binding");
+    let list = send(&app, get_with_cookie("/api/v1/admin/items?q=Admin", TOKEN)).await;
+    let body: AdminItemsResponse = list.json();
+    assert_eq!(body.items[0].bindings.len(), 1);
+    assert_eq!(body.items[0].bindings[0].source, "mangadex");
+    assert_eq!(body.items[0].bindings[0].source_id, "abc123");
+
+    let unbind = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/chapters/unbind",
+                &serde_json::json!({"provider": "manual", "external_id": "manga-adm", "source": "mangadex"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(unbind.status, StatusCode::NO_CONTENT);
+    let again = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/chapters/unbind",
+                &serde_json::json!({"provider": "manual", "external_id": "manga-adm", "source": "mangadex"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::NOT_FOUND);
+
+    let bad_source = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/chapters/bind",
+                &serde_json::json!({"provider": "manual", "external_id": "manga-adm", "source": "nope", "source_id": "1"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bad_source.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_source
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("source"))
+    );
+
+    let missing = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/chapters/refresh",
+                &serde_json::json!({"provider": "manual", "external_id": "nope"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    let empty_q = send(&app, get_with_cookie("/api/v1/admin/items?q=%20", TOKEN)).await;
+    assert_eq!(empty_q.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        empty_q
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("q"))
+    );
 }

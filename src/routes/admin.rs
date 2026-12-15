@@ -46,7 +46,7 @@ fn render_page<T: Template>(template: &T) -> Response {
     }
 }
 
-fn require_admin(user: &CurrentUser) -> bool {
+pub(crate) fn require_admin(user: &CurrentUser) -> bool {
     user.role == "admin" || user.role == "moderator"
 }
 
@@ -116,7 +116,7 @@ async fn chapters_source_of(db: &PgPool, provider: &str, external_id: &str) -> O
 }
 
 #[allow(clippy::type_complexity)]
-async fn search_chapter_items(db: &PgPool, q: Option<&str>) -> Vec<AdminChapterItem> {
+pub(crate) async fn search_chapter_items(db: &PgPool, q: Option<&str>) -> Vec<AdminChapterItem> {
     let Some(q) = q else {
         return Vec::new();
     };
