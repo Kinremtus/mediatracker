@@ -10,7 +10,9 @@
 эпизоды (`episodes`, `episodes/{n}/watched`) и главы (`chapters`,
 `chapters/{n}/read`), календарь (`GET /calendar`), статистика (`GET /stats`),
 настройки (`GET/PATCH /settings`, `POST /settings/password`, `POST
-/settings/telegram`).
+/settings/telegram`, `POST /settings/telegram/test`), ручное добавление
+(`POST /tracking/manual`), удаление аккаунта (`DELETE /account`) и сезоны TMDB
+(`seasons`, `seasons/{n}/episodes`, переключатели watched).
 
 Реализация: `src/lib.rs` (`build_router`), `src/api/`, `crates/api-types/`.
 Тесты: `tests/api_phase0.rs`.
@@ -40,12 +42,15 @@
 | --- | --- | --- |
 | 400 | `invalid_json` | тело не разбирается как JSON |
 | 400 | `invalid_query` | строка запроса не разбирается под параметры ручки |
+| 400 | `invalid_path` | сегмент пути не той формы (не число) |
 | 401 | `unauthorized` | нет cookie, сессия неизвестна или истекла |
 | 401 | `invalid_credentials` | неверная пара логин/пароль (не говорит, что именно) |
 | 404 | `not_found` | неизвестный путь под `/api/v1` |
+| 409 | `conflict` | ручной тайтл с таким названием и типом уже есть |
 | 415 | `unsupported_media_type` | не `application/json` |
 | 422 | `validation` | поля пустые или тело не совпало со схемой |
 | 429 | `rate_limited` | превышен лимит; заголовок `Retry-After` в секундах |
+| 502 | `upstream_error` | внешний сервис (Telegram, ...) не принял запрос |
 | 500 | `internal` | серверная ошибка, детали только в логе |
 
 Тексты `message` английские и технические — клиент их не показывает.
@@ -519,12 +524,98 @@ GET. Если ни строки, ни каталога нет — `404`.
 - `422 fields.chat_id` — не число и не пусто.
 - Ошибки: `400 invalid_json`, `401`.
 
+## `POST /api/v1/tracking/manual`
+
+Ручное добавление тайтла. Тело: `{title, media_type, status?, description?,
+poster_url?, year?, episodes?, chapters?, volumes?, pages?, runtime_minutes?,
+playtime_hours?}`.
+
+- `title` непустой (≤ 500); `media_type` — ключ из 14; `status` по умолчанию
+  `planned`; числа не отрицательные. Нарушение — `422` с `fields`.
+- Метрики, не относящиеся к выбранному типу, **отбрасываются** (как в
+  HTML-форме): `episodes` у `book` не сохранится.
+- `201` + `TrackingItem` (`provider: "manual"`, `external_id` — UUID).
+- `409 conflict` — тайтл с таким названием и типом уже есть; в `message`
+  указан `provider/external_id` существующего.
+- Ошибки: `400 invalid_json`, `401`.
+
+## `DELETE /api/v1/account`
+
+Тело: `{"password": "текущий пароль"}`. Необратимо: удаляются
+`activity_log`, `tracking_entries`, `sessions`, `users` одной транзакцией.
+
+- `204` + `Set-Cookie: session_id=; … Max-Age=0`.
+- Неверный пароль — `422 fields.password` (не `401`).
+- Ошибки: `400 invalid_json`, `401`.
+
+## `POST /api/v1/settings/telegram/test`
+
+- `202 {"sent": true}` — тестовое сообщение принято Telegram.
+- `422 fields.chat_id` — chat id не сохранён.
+- `502 upstream_error` — Telegram отклонил отправку.
+- Ошибки: `401`.
+
+## `GET /api/v1/media/tmdb/{external_id}/seasons`
+
+Сезоны сериала: живые данные TMDB с fallback на сохранённые в БД. `provider`
+обязан быть `tmdb`, иначе `422 fields.provider`.
+
+```json
+{"items": [{"season_number": 1, "name": "Сезон 1", "episode_count": 10,
+            "watched_count": 4, "all_watched": false}]}
+```
+
+Спецматериалы (`season_number: 0`) — в конце списка. Ошибки: `401`,
+`422 fields.provider`, `400 invalid_path`.
+
+## `GET /api/v1/media/tmdb/{external_id}/seasons/{season}/episodes`
+
+```json
+{"season_number": 1, "total": 10, "items": [
+  {"season_number": 1, "episode_number": 1, "title": "…", "overview": "…",
+   "still_path": "/abc.jpg", "air_date": "2024-01-01",
+   "duration_minutes": 50, "watched": true}
+]}
+```
+
+- `still_path` — сырой путь TMDB (`/abc.jpg`); URL картинки клиент собирает как
+  `/tmdb-image/{путь без ведущего слэша}` (`/tmdb-image/abc.jpg`). `null` —
+  кадра нет.
+
+- Если в БД эпизодов сезона нет — одна синхронная загрузка из TMDB.
+- `422 fields.season` — сезон не неотрицательное целое; `401`.
+
+## `POST /api/v1/media/tmdb/{external_id}/seasons/{season}/watched`
+
+Тело: `{"watched": true}` — отметить/снять весь сезон. Ответ `200`:
+
+```json
+{"season": {"season_number": 1, "name": "Сезон 1", "episode_count": 10,
+            "watched_count": 10, "all_watched": true},
+ "watched": 10, "progress": 10}
+```
+
+`watched` — всего просмотренных эпизодов по всем сезонам; `progress` —
+прогресс записи трекинга после синхронизации (`null`, если не отслеживается).
+`422 fields.season`, `422 fields.provider`, `400 invalid_json`, `401`.
+
+## `POST /api/v1/media/tmdb/{external_id}/seasons/{season}/episodes/{episode}/watched`
+
+Тело: `{"watched": bool}`. `watched: true` для эпизода N отмечает только его;
+`false` снимает `N..max` сезона (та же bulk-семантика, что у drawer'а).
+
+Ответ `200`: `{"episode": {…TmdbEpisode…}, "season": {…Season…}, "watched":
+2, "progress": 2}`.
+
+- `422 fields.episode` — эпизод не положительное целое; `404` — эпизода нет;
+  `401`.
+
 ## Чего пока нет
 
-Сезоны TMDB (`seasons`), админка, job'ы, хостинг SPA-бандла. CSRF-токена нет
-(`SameSite=Lax` + только GET/login/logout/tracking). Сессия фиксированная,
-30 дней, без продления. Rate limit считается в памяти процесса, то есть
-умножается на число реплик.
+Админка (`admin/*`, `jobs/{id}`), `additions` для игр, хостинг SPA-бандла.
+CSRF-токена нет (`SameSite=Lax` + только GET/login/logout/tracking).
+Сессия фиксированная, 30 дней, без продления. Rate limit считается в памяти
+процесса, то есть умножается на число реплик.
 
 Эндпоинты, которые появятся дальше, описаны в
 `docs/research/ui-migration/BACKEND-CONTRACT.md` §9.2; их форма там —

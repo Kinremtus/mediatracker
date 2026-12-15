@@ -240,7 +240,7 @@ pub const MANUAL_METRIC_FIELDS: &[ManualMetricField] = &[
 ];
 
 /// Применима ли метрика `metric` к типу медиа `media_type`.
-fn manual_metric_relevant(media_type: &str, metric: &str) -> bool {
+pub(crate) fn manual_metric_relevant(media_type: &str, metric: &str) -> bool {
     MANUAL_METRIC_FIELDS
         .iter()
         .filter(|f| f.name == metric)

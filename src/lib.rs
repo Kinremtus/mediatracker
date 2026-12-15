@@ -254,6 +254,28 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
         .route("/settings/password", post(api::settings::change_password))
         .route("/settings/telegram", post(api::settings::set_telegram))
         .route(
+            "/settings/telegram/test",
+            post(api::settings::test_telegram),
+        )
+        .route("/account", axum::routing::delete(api::account::delete))
+        .route("/tracking/manual", post(api::tracking::create_manual))
+        .route(
+            "/media/{provider}/{external_id}/seasons",
+            get(api::seasons::list),
+        )
+        .route(
+            "/media/{provider}/{external_id}/seasons/{season}/episodes",
+            get(api::seasons::episodes),
+        )
+        .route(
+            "/media/{provider}/{external_id}/seasons/{season}/watched",
+            post(api::seasons::set_season_watched),
+        )
+        .route(
+            "/media/{provider}/{external_id}/seasons/{season}/episodes/{episode}/watched",
+            post(api::seasons::set_episode_watched),
+        )
+        .route(
             "/tracking",
             get(api::tracking::list).post(api::tracking::create),
         )

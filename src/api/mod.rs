@@ -16,6 +16,7 @@ mod error;
 pub mod media_card;
 pub(crate) mod rate_limit;
 pub mod search;
+pub mod seasons;
 pub mod settings;
 pub mod stats;
 pub mod tracking;

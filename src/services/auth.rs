@@ -278,6 +278,29 @@ impl AuthService {
         Ok(valid)
     }
 
+    /// Delete a user and everything owned by them, in one transaction.
+    pub async fn delete_account(&self, user_id: Uuid) -> Result<(), sqlx::Error> {
+        let mut tx = self.db.begin().await?;
+        sqlx::query("DELETE FROM activity_log WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM tracking_entries WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Hash and store a new password (caller has already checked the current
     /// one and the length policy).
     pub async fn set_password(

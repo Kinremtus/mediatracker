@@ -28,6 +28,10 @@ pub mod codes {
     pub const INVALID_QUERY: &str = "invalid_query";
     /// A path segment has the wrong shape (for example, a non-numeric id).
     pub const INVALID_PATH: &str = "invalid_path";
+    /// The request conflicts with existing data (duplicate manual title).
+    pub const CONFLICT: &str = "conflict";
+    /// A third-party service (TMDB, Telegram, ...) failed to answer.
+    pub const UPSTREAM_ERROR: &str = "upstream_error";
     /// `Content-Type: application/json` was not sent.
     pub const UNSUPPORTED_MEDIA_TYPE: &str = "unsupported_media_type";
     /// Over the per-IP limit; `Retry-After` carries the wait in seconds.
@@ -579,4 +583,108 @@ pub struct PasswordChangeRequest {
 pub struct TelegramSettingsRequest {
     #[serde(default)]
     pub chat_id: String,
+}
+
+/// `POST /api/v1/settings/telegram/test` response (`202`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelegramTestResponse {
+    pub sent: bool,
+}
+
+/// `POST /api/v1/tracking/manual` body: a hand-entered title.
+///
+/// `title`, `media_type` are required; `status` defaults to `planned`. Metrics
+/// that do not belong to the chosen media type are dropped server-side, the
+/// same rule the HTML form applies.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualAddRequest {
+    pub title: String,
+    pub media_type: String,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub poster_url: Option<String>,
+    #[serde(default)]
+    pub year: Option<i16>,
+    #[serde(default)]
+    pub episodes: Option<i32>,
+    #[serde(default)]
+    pub chapters: Option<i32>,
+    #[serde(default)]
+    pub volumes: Option<i32>,
+    #[serde(default)]
+    pub pages: Option<i32>,
+    #[serde(default)]
+    pub runtime_minutes: Option<i32>,
+    #[serde(default)]
+    pub playtime_hours: Option<i32>,
+}
+
+/// `DELETE /api/v1/account` body: the current password proves intent.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteAccountRequest {
+    pub password: String,
+}
+
+/// One TMDB season of a series with its watched counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeasonDto {
+    pub season_number: i32,
+    pub name: String,
+    pub episode_count: i32,
+    pub watched_count: i32,
+    pub all_watched: bool,
+}
+
+/// `GET /api/v1/media/tmdb/{external_id}/seasons` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeasonsResponse {
+    pub items: Vec<SeasonDto>,
+}
+
+/// One TMDB episode of a season.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TmdbEpisodeDto {
+    pub season_number: i32,
+    pub episode_number: i32,
+    pub title: Option<String>,
+    pub overview: Option<String>,
+    /// Raw TMDB still path (`/abc.jpg`); the client builds the proxied URL as
+    /// `/tmdb-image/{path without the leading slash}`. `None` when the episode
+    /// has no still.
+    pub still_path: Option<String>,
+    pub air_date: Option<chrono::NaiveDate>,
+    pub duration_minutes: Option<i32>,
+    pub watched: bool,
+}
+
+/// `GET /api/v1/media/tmdb/{external_id}/seasons/{season}/episodes` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeasonEpisodesResponse {
+    pub season_number: i32,
+    pub total: usize,
+    pub items: Vec<TmdbEpisodeDto>,
+}
+
+/// `POST .../seasons/{season}/watched` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeasonToggleResponse {
+    pub season: SeasonDto,
+    /// Total watched episodes across all seasons of the series.
+    pub watched: i32,
+    /// Tracking entry progress after the sync; `None` when not tracked.
+    pub progress: Option<i32>,
+}
+
+/// `POST .../seasons/{season}/episodes/{episode}/watched` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TmdbEpisodeToggleResponse {
+    pub episode: TmdbEpisodeDto,
+    pub season: SeasonDto,
+    /// Total watched episodes across all seasons of the series.
+    pub watched: i32,
+    /// Tracking entry progress after the sync; `None` when not tracked.
+    pub progress: Option<i32>,
 }

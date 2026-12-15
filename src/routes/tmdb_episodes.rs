@@ -62,7 +62,7 @@ pub struct SetWatchedForm {
     pub watched: bool,
 }
 
-fn season_name(season_number: i32) -> String {
+pub(crate) fn season_name(season_number: i32) -> String {
     if season_number == 0 {
         "Спецматериалы".to_string()
     } else {
@@ -78,7 +78,7 @@ async fn get_media_id_by_external(pool: &sqlx::PgPool, external_id: &str) -> Opt
         .unwrap_or(None)
 }
 
-async fn build_season_rows_from_tmdb(
+pub(crate) async fn build_season_rows_from_tmdb(
     state: &AppState,
     external_id: &str,
     user_id: Uuid,
@@ -120,7 +120,7 @@ async fn build_season_rows_from_tmdb(
     rows
 }
 
-async fn build_season_rows_from_db(
+pub(crate) async fn build_season_rows_from_db(
     state: &AppState,
     external_id: &str,
     user_id: Uuid,

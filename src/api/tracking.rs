@@ -15,7 +15,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mediatracker_api_types::{
-    AddToTrackingRequest, ApiError, TrackingListResponse, TrackingPatch, codes,
+    AddToTrackingRequest, ApiError, ManualAddRequest, TrackingListResponse, TrackingPatch, codes,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -24,6 +24,7 @@ use super::dto;
 use super::error;
 use crate::app_state::AppState;
 use crate::middleware::CurrentUser;
+use crate::models::media_item::CreateMediaItem;
 use crate::models::tracking_entry::UpdateTracking;
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +201,131 @@ pub async fn create(
         StatusCode::CREATED
     };
     (status_code, Json(body)).into_response()
+}
+
+/// `POST /api/v1/tracking/manual`: add a hand-entered title.
+///
+/// `provider = "manual"`, `external_id` is a fresh UUID. Metrics that do not
+/// belong to the chosen media type are dropped, the same rule the HTML form
+/// applies; a duplicate (same media type and title) is `409 conflict` with the
+/// existing identity in the message.
+pub async fn create_manual(
+    user: CurrentUser,
+    State(state): State<AppState>,
+    payload: Result<Json<ManualAddRequest>, JsonRejection>,
+) -> Response {
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return error::json_rejection(rejection),
+    };
+
+    let title = request.title.trim().to_string();
+    let media_type = request.media_type.trim().to_string();
+    let status = request
+        .status
+        .as_deref()
+        .unwrap_or("planned")
+        .trim()
+        .to_string();
+
+    let mut fields = BTreeMap::new();
+    if title.is_empty() {
+        fields.insert("title".to_string(), "Required".to_string());
+    } else if title.chars().count() > 500 {
+        fields.insert(
+            "title".to_string(),
+            "Must be at most 500 characters".to_string(),
+        );
+    }
+    if !crate::routes::tracking::manual_media_types().contains(&media_type.as_str()) {
+        fields.insert(
+            "media_type".to_string(),
+            "Unknown media type key".to_string(),
+        );
+    }
+    if !crate::routes::tracking::all_status_keys().contains(&status.as_str()) {
+        fields.insert(
+            "status".to_string(),
+            "Unknown status key; expected one of: in_progress, completed, planned, dropped, paused"
+                .to_string(),
+        );
+    }
+    for (name, value) in [
+        ("year", request.year.map(i32::from)),
+        ("episodes", request.episodes),
+        ("chapters", request.chapters),
+        ("volumes", request.volumes),
+        ("pages", request.pages),
+        ("runtime_minutes", request.runtime_minutes),
+        ("playtime_hours", request.playtime_hours),
+    ] {
+        if matches!(value, Some(v) if v < 0) {
+            fields.insert(name.to_string(), "Must not be negative".to_string());
+        }
+    }
+    if !fields.is_empty() {
+        return error::response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ApiError::with_fields(codes::VALIDATION, "Invalid fields", fields),
+        );
+    }
+
+    match state.tracking.find_duplicate(&media_type, &title).await {
+        Ok(Some((provider, external_id))) => {
+            return error::response(
+                StatusCode::CONFLICT,
+                ApiError::new(
+                    codes::CONFLICT,
+                    format!(
+                        "A title with this name and type already exists: {provider}/{external_id}"
+                    ),
+                ),
+            );
+        }
+        Ok(None) => {}
+        Err(e) => return error::internal("api tracking: manual duplicate check", e),
+    }
+
+    let metric = |value: Option<i32>, name: &str| {
+        value.filter(|_| crate::routes::tracking::manual_metric_relevant(&media_type, name))
+    };
+    let media = CreateMediaItem {
+        provider: "manual".to_string(),
+        external_id: Uuid::new_v4().to_string(),
+        media_type: media_type.clone(),
+        title: title.clone(),
+        description: request.description.filter(|s| !s.trim().is_empty()),
+        poster_url: request.poster_url.filter(|s| !s.trim().is_empty()),
+        year: request.year,
+        episodes: metric(request.episodes, "episodes"),
+        chapters: metric(request.chapters, "chapters"),
+        volumes: metric(request.volumes, "volumes"),
+        pages: metric(request.pages, "pages"),
+        runtime_minutes: metric(request.runtime_minutes, "runtime_minutes"),
+        playtime_hours: metric(request.playtime_hours, "playtime_hours"),
+        ..Default::default()
+    };
+
+    let entry = match state.tracking.add_to_list(user.id, &media, &status).await {
+        Ok(entry) => entry,
+        Err(e) => return error::internal("api tracking: manual add", e),
+    };
+
+    let entry_with_media = match state.tracking.get_entry_with_media(user.id, entry.id).await {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return error::internal("api tracking: reload manual entry", "missing row"),
+        Err(e) => return error::internal("api tracking: reload manual entry", e),
+    };
+    let row =
+        crate::routes::tracking::progress_row_with_bonus(&state, user.id, &entry_with_media).await;
+    (
+        StatusCode::CREATED,
+        Json(dto::tracking_item(
+            &entry_with_media,
+            Some((row.bonus_read, row.bonus_total)),
+        )),
+    )
+        .into_response()
 }
 
 /// `PATCH /api/v1/tracking/{id}`.

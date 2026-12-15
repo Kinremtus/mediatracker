@@ -23,8 +23,9 @@ use mediatracker::services::auth::hash_token;
 use mediatracker::{RouterLimiters, build_router};
 use mediatracker_api_types::{
     ApiErrorResponse, BootstrapResponse, CalendarResponse, ChapterToggleResponse, ChaptersResponse,
-    EpisodeToggleResponse, EpisodesResponse, LoginRequest, SettingsResponse, StatsResponse,
-    TrackingItemDto, TrackingListResponse, UserResponse, codes,
+    EpisodeToggleResponse, EpisodesResponse, LoginRequest, SeasonEpisodesResponse,
+    SeasonToggleResponse, SettingsResponse, StatsResponse, TelegramTestResponse,
+    TmdbEpisodeToggleResponse, TrackingItemDto, TrackingListResponse, UserResponse, codes,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -2296,4 +2297,404 @@ async fn settings_telegram_chat_id_saves_validates_and_clears() {
     let body: SettingsResponse = cleared.json();
     assert_eq!(body.telegram_chat_id, None);
     assert!(!body.telegram_notifications_enabled);
+}
+
+// ---------------------------------------------------------------------------
+// Manual add, account delete, Telegram test, TMDB seasons.
+// ---------------------------------------------------------------------------
+
+fn delete_json(uri: &str, body: &impl serde::Serialize) -> Request<Body> {
+    Request::builder()
+        .method("DELETE")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(body).expect("serialize the body"),
+        ))
+        .expect("build a JSON DELETE request")
+}
+
+#[tokio::test]
+async fn manual_add_creates_a_title_drops_foreign_metrics_and_rejects_duplicates() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "manual-user").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    let created = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking/manual",
+                &serde_json::json!({
+                    "title": "My Story", "media_type": "book", "status": "in_progress",
+                    "pages": 320, "episodes": 12, "description": "Hand written",
+                    "year": 2024
+                }),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let item: TrackingItemDto = created.json();
+    assert_eq!(item.media.provider, "manual");
+    assert_eq!(item.media.media_type, "book");
+    assert_eq!(item.media.title, "My Story");
+    assert_eq!(item.media.pages, Some(320));
+    assert_eq!(item.media.year, Some(2024));
+    assert_eq!(
+        item.media.episodes, None,
+        "episodes are not a metric of a book"
+    );
+    assert_eq!(item.entry.status, "in_progress");
+
+    let duplicate = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking/manual",
+                &serde_json::json!({"title": "My Story", "media_type": "book"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(duplicate.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate.error().error.code, codes::CONFLICT);
+
+    let blank = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking/manual",
+                &serde_json::json!({"title": "  ", "media_type": "book"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(blank.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        blank
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("title"))
+    );
+
+    let bad_type = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking/manual",
+                &serde_json::json!({"title": "X", "media_type": "film"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bad_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_type
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("media_type"))
+    );
+
+    let negative = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/tracking/manual",
+                &serde_json::json!({"title": "Y", "media_type": "book", "pages": -1}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(negative.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        negative
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("pages"))
+    );
+
+    let list = send(&app, get_with_cookie("/api/v1/tracking", TOKEN)).await;
+    assert_eq!(list.json::<TrackingListResponse>().items.len(), 1);
+}
+
+#[tokio::test]
+async fn account_delete_requires_the_password_and_wipes_the_user() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "delete-me").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    let wrong = send(
+        &app,
+        with_cookie(
+            delete_json(
+                "/api/v1/account",
+                &serde_json::json!({"password": "definitely-wrong"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        wrong
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("password"))
+    );
+    let still_alive = send(&app, get_with_cookie("/api/v1/me", TOKEN)).await;
+    assert_eq!(still_alive.status, StatusCode::OK);
+
+    let deleted = send(
+        &app,
+        with_cookie(
+            delete_json(
+                "/api/v1/account",
+                &serde_json::json!({"password": PASSWORD}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert!(deleted.set_cookie().contains("Max-Age=0"));
+
+    let me = send(&app, get_with_cookie("/api/v1/me", TOKEN)).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+
+    let login = send(
+        &app,
+        post_json(
+            "/api/v1/auth/login",
+            &LoginRequest {
+                username: "delete-me".to_string(),
+                password: PASSWORD.to_string(),
+            },
+        ),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::UNAUTHORIZED);
+
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("count users");
+    assert_eq!(remaining, 0);
+}
+
+#[tokio::test]
+async fn telegram_test_requires_a_chat_id_and_accepts_when_configured() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "telegram-test").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    let no_chat = send(
+        &app,
+        with_cookie(
+            post_json("/api/v1/settings/telegram/test", &serde_json::json!({})),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(no_chat.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        no_chat
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("chat_id"))
+    );
+
+    let saved = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/settings/telegram",
+                &serde_json::json!({"chat_id": "123456"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK);
+
+    // The test environment has no bot token: the notifier is a no-op and the
+    // handler reports the accepted send without touching the network.
+    let sent = send(
+        &app,
+        with_cookie(
+            post_json("/api/v1/settings/telegram/test", &serde_json::json!({})),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::ACCEPTED);
+    let body: TelegramTestResponse = sent.json();
+    assert!(body.sent);
+}
+
+#[tokio::test]
+async fn seasons_endpoints_validate_provider_and_path_numbers() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "seasons-validate").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    let wrong_provider = send(
+        &app,
+        get_with_cookie("/api/v1/media/shikimori/20/seasons", TOKEN),
+    )
+    .await;
+    assert_eq!(wrong_provider.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        wrong_provider
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("provider"))
+    );
+
+    let bad_season = send(
+        &app,
+        get_with_cookie("/api/v1/media/tmdb/1399/seasons/x/episodes", TOKEN),
+    )
+    .await;
+    assert_eq!(bad_season.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_season
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("season"))
+    );
+
+    let bad_episode = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/tmdb/1399/seasons/1/episodes/0/watched",
+                &serde_json::json!({"watched": true}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bad_episode.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_episode
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("episode"))
+    );
+}
+
+#[tokio::test]
+async fn tmdb_season_and_episode_toggles_sync_progress() {
+    use mediatracker::services::external::tmdb::TmdbEpisodeInfo;
+
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "seasons-toggle").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let media = seed_media(&ctx, "tmdb", "1399", "series", "Test Show", Some(3)).await;
+    seed_entry(&ctx, user_id, media, "in_progress", 0).await;
+    mediatracker::services::tmdb_episodes::store_episodes(
+        &ctx.pool,
+        "1399",
+        1,
+        &[
+            TmdbEpisodeInfo {
+                episode_number: 1,
+                name: Some("One".to_string()),
+                overview: None,
+                still_path: None,
+                air_date: Some("2024-01-01".to_string()),
+                runtime: Some(50),
+            },
+            TmdbEpisodeInfo {
+                episode_number: 2,
+                name: Some("Two".to_string()),
+                overview: None,
+                still_path: None,
+                air_date: Some("2024-01-08".to_string()),
+                runtime: Some(50),
+            },
+            TmdbEpisodeInfo {
+                episode_number: 3,
+                name: Some("Three".to_string()),
+                overview: None,
+                still_path: None,
+                air_date: Some("2024-01-15".to_string()),
+                runtime: Some(50),
+            },
+        ],
+    )
+    .await
+    .expect("seed tmdb episodes");
+    let app = router(&ctx);
+
+    let episodes = send(
+        &app,
+        get_with_cookie("/api/v1/media/tmdb/1399/seasons/1/episodes", TOKEN),
+    )
+    .await;
+    assert_eq!(episodes.status, StatusCode::OK);
+    let body: SeasonEpisodesResponse = episodes.json();
+    assert_eq!(body.season_number, 1);
+    assert_eq!(body.total, 3);
+    assert_eq!(body.items[0].episode_number, 1);
+    assert_eq!(body.items[0].title.as_deref(), Some("One"));
+    assert!(!body.items[0].watched);
+
+    let whole_season = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/tmdb/1399/seasons/1/watched",
+                &serde_json::json!({"watched": true}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(whole_season.status, StatusCode::OK);
+    let toggle: SeasonToggleResponse = whole_season.json();
+    assert_eq!(toggle.season.episode_count, 3);
+    assert_eq!(toggle.season.watched_count, 3);
+    assert!(toggle.season.all_watched);
+    assert_eq!(toggle.watched, 3);
+    assert_eq!(toggle.progress, Some(3));
+
+    // Unwatching episode 2 clears 2..max (the same bulk rule as the drawer).
+    let single = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/media/tmdb/1399/seasons/1/episodes/2/watched",
+                &serde_json::json!({"watched": false}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(single.status, StatusCode::OK);
+    let toggle: TmdbEpisodeToggleResponse = single.json();
+    assert_eq!(toggle.episode.episode_number, 2);
+    assert!(!toggle.episode.watched);
+    assert_eq!(toggle.season.watched_count, 1);
+    assert_eq!(toggle.watched, 1);
+    assert_eq!(toggle.progress, Some(1));
 }

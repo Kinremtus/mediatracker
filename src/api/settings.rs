@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use mediatracker_api_types::{
     ApiError, PasswordChangeRequest, SettingsPatch, SettingsResponse, TelegramSettingsRequest,
-    codes,
+    TelegramTestResponse, codes,
 };
 
 use super::error;
@@ -206,6 +206,43 @@ pub async fn set_telegram(
         Ok(Some(profile)) => Json(profile_response(profile)).into_response(),
         Ok(None) => error::internal("api settings: profile missing", "no users row"),
         Err(e) => error::internal("api settings: reload profile", e),
+    }
+}
+
+/// Send a Telegram test message to the saved chat id.
+///
+/// `202 {"sent": true}` on success; `422 fields.chat_id` when no chat id is
+/// configured; `502 upstream_error` when Telegram rejects the message (the
+/// client should show the message, not treat it as its own bug).
+pub async fn test_telegram(user: CurrentUser, State(state): State<AppState>) -> Response {
+    let profile = match state.auth.get_profile(user.id).await {
+        Ok(Some(profile)) => profile,
+        Ok(None) => return error::internal("api settings: profile missing", "no users row"),
+        Err(e) => return error::internal("api settings: load profile", e),
+    };
+    let Some(chat_id) = profile
+        .telegram_chat_id
+        .filter(|chat_id| !chat_id.trim().is_empty())
+    else {
+        return field_error("chat_id", "Set a Telegram chat id first");
+    };
+
+    match state.telegram.send_test_message(&chat_id).await {
+        Ok(_) => (
+            StatusCode::ACCEPTED,
+            Json(TelegramTestResponse { sent: true }),
+        )
+            .into_response(),
+        Err(e) => {
+            tracing::warn!(error = %e, "api settings: telegram test failed");
+            error::response(
+                StatusCode::BAD_GATEWAY,
+                ApiError::new(
+                    codes::UPSTREAM_ERROR,
+                    "Telegram did not accept the test message",
+                ),
+            )
+        }
     }
 }
 
