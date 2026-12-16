@@ -22,7 +22,7 @@ use mediatracker::models::user::CreateUser;
 use mediatracker::services::auth::hash_token;
 use mediatracker::{RouterLimiters, build_router};
 use mediatracker_api_types::{
-    AdminItemsResponse, ApiErrorResponse, BootstrapResponse, CalendarResponse,
+    AdditionsResponse, AdminItemsResponse, ApiErrorResponse, BootstrapResponse, CalendarResponse,
     ChapterToggleResponse, ChaptersResponse, EpisodeToggleResponse, EpisodesResponse,
     JobAcceptedResponse, JobResponse, JobResultDto, LoginRequest, SeasonEpisodesResponse,
     SeasonToggleResponse, SettingsResponse, StatsResponse, TelegramTestResponse,
@@ -557,6 +557,7 @@ async fn every_protected_api_endpoint_answers_401_without_a_redirect() {
         post_json("/api/v1/admin/refresh-details", &serde_json::json!({})),
         post_json("/api/v1/admin/enrich-chapters", &serde_json::json!({})),
         get("/api/v1/jobs/00000000-0000-4000-8000-000000000000"),
+        get("/api/v1/media/rawg/555/additions"),
     ];
 
     for request in requests {
@@ -3198,4 +3199,62 @@ async fn admin_jobs_start_poll_progress_and_report_results() {
         })
     );
     assert!(done_enrich.error.is_none());
+}
+
+#[tokio::test]
+async fn game_additions_returns_cached_rows_sorted_and_unknown_provider_is_empty() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "additions-user").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    let row = |id: &str, name: &str, kind: &str, released: Option<(i32, u32, u32)>| {
+        mediatracker::services::external::AdditionRow {
+            addition_external_id: id.to_string(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            released: released
+                .and_then(|(year, month, day)| chrono::NaiveDate::from_ymd_opt(year, month, day)),
+        }
+    };
+    let seeded = vec![
+        row("1", "Zzz", "addition", None),
+        row("2", "Blood and Wine", "expansion", Some((2016, 5, 31))),
+        row("3", "Hearts of Stone", "dlc", Some((2015, 10, 13))),
+    ];
+    mediatracker::services::additions::upsert_additions(&ctx.pool, "rawg", "555", &seeded)
+        .await
+        .expect("seed additions");
+    let app = router(&ctx);
+
+    let reply = send(
+        &app,
+        get_with_cookie("/api/v1/media/rawg/555/additions", TOKEN),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK);
+    let body: AdditionsResponse = reply.json();
+    let names: Vec<&str> = body.items.iter().map(|item| item.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["Hearts of Stone", "Blood and Wine", "Zzz"],
+        "dated rows ascending, undated rows last by name"
+    );
+    assert_eq!(body.items[0].addition_external_id, "3");
+    assert_eq!(body.items[0].kind, "dlc");
+    assert_eq!(
+        body.items[0].released,
+        Some(chrono::NaiveDate::from_ymd_opt(2015, 10, 13).expect("valid date"))
+    );
+    assert_eq!(body.items[2].released, None);
+
+    // Unknown providers never call a network client and simply yield an empty
+    // list; the cache is read first for known ones.
+    let empty = send(
+        &app,
+        get_with_cookie("/api/v1/media/unknown/game/additions", TOKEN),
+    )
+    .await;
+    assert_eq!(empty.status, StatusCode::OK);
+    let body: AdditionsResponse = empty.json();
+    assert!(body.items.is_empty());
 }

@@ -819,3 +819,20 @@ pub struct JobResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
+
+/// One DLC / expansion of a game.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdditionDto {
+    pub addition_external_id: String,
+    pub name: String,
+    /// `dlc`, `expansion` or `addition`.
+    pub kind: String,
+    /// Release date (`YYYY-MM-DD`), `null` when the provider has no date.
+    pub released: Option<chrono::NaiveDate>,
+}
+
+/// `GET /api/v1/media/{provider}/{external_id}/additions` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdditionsResponse {
+    pub items: Vec<AdditionDto>,
+}

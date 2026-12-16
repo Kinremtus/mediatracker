@@ -621,7 +621,7 @@ fields.q`).
 ```json
 {"items": [{"provider": "manual", "external_id": "manga-adm", "title": "Admin Manga",
             "media_type": "manga", "chapters": 12, "chapters_manual": true,
-            "source_label": "manual", "bindings": [{"source": "kakao", "source_id": "…"}]}]}
+            "source_label": "ручной", "bindings": [{"source": "kakao", "source_id": "…"}]}]}
 ```
 
 ## `POST /api/v1/admin/chapters/manual`
@@ -724,9 +724,28 @@ fields.source`/`fields.source_id`; `404`; `403`.
 - Опрос раз в 1–2 с достаточен: прогресс обновляется после каждого элемента.
 - Ошибки: `400 invalid_path`, `401`, `403 forbidden`, `404 not_found`.
 
+## `GET /api/v1/media/{provider}/{external_id}/additions`
+
+DLC/дополнения игры. DB-first: если кэш `game_additions` пуст — одна
+синхронная попытка загрузки от провайдера (`rawg`, `igdb`; для других
+провайдеров — пустой список без сети), затем повторное чтение. Ошибка
+провайдера не превращается в 5xx — приходит `200` с пустым (или уже
+закэшированным) списком; `500 internal` только при ошибке БД.
+
+```json
+{"items": [{"addition_external_id": "123", "name": "Blood and Wine",
+            "kind": "expansion", "released": "2016-05-31"}]}
+```
+
+- Сортировка: сначала датированные по возрастанию `released`, затем
+  недатированные по `name`.
+- `kind`: `dlc` | `expansion` | `addition`. `released`: `YYYY-MM-DD` или
+  `null`.
+- Ошибки: `401`, `400 invalid_path`, `500 internal`.
+
 ## Чего пока нет
 
-`additions` для игр, хостинг SPA-бандла.
+Хостинг SPA-бандла.
 CSRF-токена нет (`SameSite=Lax` + только GET/login/logout/tracking).
 Сессия фиксированная, 30 дней, без продления. Rate limit считается в памяти
 процесса, то есть умножается на число реплик.

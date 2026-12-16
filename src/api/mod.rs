@@ -6,6 +6,7 @@
 //! with field names, and `429` with `Retry-After`.
 
 pub mod account;
+pub mod additions;
 pub mod admin;
 pub mod auth;
 pub mod bootstrap;

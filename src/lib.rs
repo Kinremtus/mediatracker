@@ -272,6 +272,10 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
         .route("/account", axum::routing::delete(api::account::delete))
         .route("/tracking/manual", post(api::tracking::create_manual))
         .route(
+            "/media/{provider}/{external_id}/additions",
+            get(api::additions::list),
+        )
+        .route(
             "/media/{provider}/{external_id}/seasons",
             get(api::seasons::list),
         )
