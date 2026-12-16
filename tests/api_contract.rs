@@ -24,9 +24,10 @@ use mediatracker::{RouterLimiters, build_router};
 use mediatracker_api_types::{
     AdditionsResponse, AdminItemsResponse, ApiErrorResponse, BootstrapResponse, CalendarResponse,
     ChapterToggleResponse, ChaptersResponse, EpisodeToggleResponse, EpisodesResponse,
-    JobAcceptedResponse, JobResponse, JobResultDto, LoginRequest, SeasonEpisodesResponse,
-    SeasonToggleResponse, SettingsResponse, StatsResponse, TelegramTestResponse,
-    TmdbEpisodeToggleResponse, TrackingItemDto, TrackingListResponse, UserResponse, codes,
+    ForgotPasswordResponse, JobAcceptedResponse, JobResponse, JobResultDto, LoginRequest,
+    ResetTokenResponse, SeasonEpisodesResponse, SeasonToggleResponse, SettingsResponse,
+    StatsResponse, TelegramTestResponse, TmdbEpisodeToggleResponse, TrackingItemDto,
+    TrackingListResponse, UserResponse, codes,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -3257,4 +3258,322 @@ async fn game_additions_returns_cached_rows_sorted_and_unknown_provider_is_empty
     assert_eq!(empty.status, StatusCode::OK);
     let body: AdditionsResponse = empty.json();
     assert!(body.items.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Auth flows for the SPA cut-over: register, forgot/reset password.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn auth_register_creates_an_account_validates_fields_and_rejects_duplicates() {
+    let ctx = common::TestContext::new().await;
+    let app = router(&ctx);
+
+    let invalid = send(
+        &app,
+        post_json(
+            "/api/v1/auth/register",
+            &serde_json::json!({"username": "  ", "email": "not-an-email", "password": "123"}),
+        ),
+    )
+    .await;
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let fields = invalid.error().error.fields.expect("validation fields");
+    assert!(fields.contains_key("username"), "{fields:?}");
+    assert!(fields.contains_key("email"), "{fields:?}");
+    assert!(fields.contains_key("password"), "{fields:?}");
+
+    let created = send(
+        &app,
+        post_json(
+            "/api/v1/auth/register",
+            &serde_json::json!({
+                "username": " fresh-user ",
+                "email": " fresh@example.com ",
+                "password": "secret123"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert!(
+        !created.headers.contains_key(header::SET_COOKIE),
+        "registration must not sign the user in"
+    );
+    let body: UserResponse = created.json();
+    assert_eq!(body.user.username, "fresh-user");
+    assert_eq!(body.user.email, "fresh@example.com");
+    assert_eq!(body.user.role, "user");
+    assert_eq!(body.user.default_search_type, None);
+
+    let duplicate_name = send(
+        &app,
+        post_json(
+            "/api/v1/auth/register",
+            &serde_json::json!({"username": "fresh-user", "email": "other@example.com", "password": "secret123"}),
+        ),
+    )
+    .await;
+    assert_eq!(duplicate_name.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate_name.error().error.code, codes::CONFLICT);
+
+    let duplicate_email = send(
+        &app,
+        post_json(
+            "/api/v1/auth/register",
+            &serde_json::json!({"username": "other-user", "email": "fresh@example.com", "password": "secret123"}),
+        ),
+    )
+    .await;
+    assert_eq!(duplicate_email.status, StatusCode::CONFLICT);
+    assert_eq!(duplicate_email.error().error.code, codes::CONFLICT);
+
+    let login = send(
+        &app,
+        post_json(
+            "/api/v1/auth/login",
+            &serde_json::json!({"username": "fresh-user", "password": "secret123"}),
+        ),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn auth_forgot_password_validates_email_and_requires_a_delivery_channel() {
+    let ctx = common::TestContext::new().await;
+    let app = router(&ctx);
+
+    let empty = send(
+        &app,
+        post_json(
+            "/api/v1/auth/forgot-password",
+            &serde_json::json!({"email": " "}),
+        ),
+    )
+    .await;
+    assert_eq!(empty.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        empty
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("email"))
+    );
+
+    let unavailable = send(
+        &app,
+        post_json(
+            "/api/v1/auth/forgot-password",
+            &serde_json::json!({"email": "user@example.com"}),
+        ),
+    )
+    .await;
+    assert_eq!(unavailable.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(unavailable.error().error.code, codes::UNAVAILABLE);
+
+    // With a channel configured an unknown email still gets the uniform 202
+    // and no token row is created for it.
+    let state = ctx.app_state_with_email().await;
+    let mail_app = build_router(state, RouterLimiters::new(10, 30));
+    let sent = send(
+        &mail_app,
+        post_json(
+            "/api/v1/auth/forgot-password",
+            &serde_json::json!({"email": "unknown@example.com"}),
+        ),
+    )
+    .await;
+    assert_eq!(sent.status, StatusCode::ACCEPTED);
+    let body: ForgotPasswordResponse = sent.json();
+    assert!(body.sent);
+    let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens")
+        .fetch_one(&ctx.pool)
+        .await
+        .expect("count reset tokens");
+    assert_eq!(tokens, 0);
+}
+
+#[tokio::test]
+async fn auth_reset_password_validates_token_and_fields_and_is_one_time() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "reset-api").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = build_router(ctx.state.clone(), RouterLimiters::new(100, 30));
+
+    let missing = send(&app, get("/api/v1/auth/reset-password")).await;
+    assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        missing
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("token"))
+    );
+
+    let bad = send(&app, get("/api/v1/auth/reset-password?token=not-a-token")).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad.error().error.code, codes::INVALID_TOKEN);
+
+    let token = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) \
+         VALUES ($1, $2, NOW() + INTERVAL '1 hour')",
+    )
+    .bind(user_id)
+    .bind(hash_token(&token))
+    .execute(&ctx.pool)
+    .await
+    .expect("seed a reset token");
+
+    let valid = send(
+        &app,
+        get(&format!("/api/v1/auth/reset-password?token={token}")),
+    )
+    .await;
+    assert_eq!(valid.status, StatusCode::OK);
+    let body: ResetTokenResponse = valid.json();
+    assert!(body.valid);
+
+    let weak = send(
+        &app,
+        post_json(
+            "/api/v1/auth/reset-password",
+            &serde_json::json!({"token": token, "password": "123", "confirm_password": "123"}),
+        ),
+    )
+    .await;
+    assert_eq!(weak.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        weak.error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("password"))
+    );
+
+    let mismatch = send(
+        &app,
+        post_json(
+            "/api/v1/auth/reset-password",
+            &serde_json::json!({
+                "token": token,
+                "password": "newpass123",
+                "confirm_password": "otherpass123"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(mismatch.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        mismatch
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("confirm_password"))
+    );
+
+    let dead_token = send(
+        &app,
+        post_json(
+            "/api/v1/auth/reset-password",
+            &serde_json::json!({
+                "token": "dead-token",
+                "password": "newpass123",
+                "confirm_password": "newpass123"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(dead_token.status, StatusCode::BAD_REQUEST);
+    assert_eq!(dead_token.error().error.code, codes::INVALID_TOKEN);
+
+    let reset = send(
+        &app,
+        post_json(
+            "/api/v1/auth/reset-password",
+            &serde_json::json!({
+                "token": token,
+                "password": "newpass123",
+                "confirm_password": "newpass123"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+    assert!(reset.body.is_empty());
+    assert!(!reset.headers.contains_key(header::SET_COOKIE));
+
+    // Existing session is invalidated, the link is single-use, the old
+    // password no longer works and the new one does.
+    let me = send(&app, get_with_cookie("/api/v1/me", TOKEN)).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED);
+
+    let reused = send(
+        &app,
+        get(&format!("/api/v1/auth/reset-password?token={token}")),
+    )
+    .await;
+    assert_eq!(reused.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reused.error().error.code, codes::INVALID_TOKEN);
+
+    let tokens: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM password_reset_tokens WHERE user_id = $1")
+            .bind(user_id)
+            .fetch_one(&ctx.pool)
+            .await
+            .expect("count remaining reset tokens");
+    assert_eq!(tokens, 0);
+
+    let old_login = send(
+        &app,
+        post_json(
+            "/api/v1/auth/login",
+            &serde_json::json!({"username": "reset-api", "password": PASSWORD}),
+        ),
+    )
+    .await;
+    assert_eq!(old_login.status, StatusCode::UNAUTHORIZED);
+
+    let new_login = send(
+        &app,
+        post_json(
+            "/api/v1/auth/login",
+            &serde_json::json!({"username": "reset-api", "password": "newpass123"}),
+        ),
+    )
+    .await;
+    assert_eq!(new_login.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn auth_public_endpoints_share_the_rate_limit() {
+    let ctx = common::TestContext::new().await;
+    let app = build_router(ctx.state.clone(), RouterLimiters::new(1, 30));
+
+    let first = send(
+        &app,
+        post_json(
+            "/api/v1/auth/register",
+            &serde_json::json!({
+                "username": "rate-user",
+                "email": "rate@example.com",
+                "password": "secret123"
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED);
+
+    let second = send(
+        &app,
+        post_json(
+            "/api/v1/auth/forgot-password",
+            &serde_json::json!({"email": "rate2@example.com"}),
+        ),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(second.headers.contains_key(header::RETRY_AFTER));
+    assert_eq!(second.content_type(), "application/json");
+    assert_eq!(second.error().error.code, codes::RATE_LIMITED);
 }

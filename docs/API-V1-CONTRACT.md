@@ -11,11 +11,13 @@
 `chapters/{n}/read`), календарь (`GET /calendar`), статистика (`GET /stats`),
 настройки (`GET/PATCH /settings`, `POST /settings/password`, `POST
 /settings/telegram`, `POST /settings/telegram/test`), ручное добавление
-(`POST /tracking/manual`), удаление аккаунта (`DELETE /account`) и сезоны TMDB
-(`seasons`, `seasons/{n}/episodes`, переключатели watched).
+(`POST /tracking/manual`), удаление аккаунта (`DELETE /account`), сезоны TMDB
+(`seasons`, `seasons/{n}/episodes`, переключатели watched), дополнения игр
+(`additions`), админка (`admin/*`, `jobs/{id}`) и auth-потоки
+(`auth/register`, `auth/forgot-password`, `auth/reset-password`).
 
 Реализация: `src/lib.rs` (`build_router`), `src/api/`, `crates/api-types/`.
-Тесты: `tests/api_phase0.rs`.
+Тесты: `tests/api_contract.rs`.
 
 ## Общее
 
@@ -43,6 +45,7 @@
 | 400 | `invalid_json` | тело не разбирается как JSON |
 | 400 | `invalid_query` | строка запроса не разбирается под параметры ручки |
 | 400 | `invalid_path` | сегмент пути не той формы (не число) |
+| 400 | `invalid_token` | ссылка сброса пароля неизвестна, истекла или уже использована |
 | 401 | `unauthorized` | нет cookie, сессия неизвестна или истекла |
 | 401 | `invalid_credentials` | неверная пара логин/пароль (не говорит, что именно) |
 | 404 | `not_found` | неизвестный путь под `/api/v1` |
@@ -52,6 +55,7 @@
 | 422 | `validation` | поля пустые или тело не совпало со схемой |
 | 429 | `rate_limited` | превышен лимит; заголовок `Retry-After` в секундах |
 | 502 | `upstream_error` | внешний сервис (Telegram, ...) не принял запрос |
+| 503 | `unavailable` | у восстановления пароля нет канала доставки (email/Telegram не настроены) |
 | 500 | `internal` | серверная ошибка, детали только в логе |
 
 Тексты `message` английские и технические — клиент их не показывает.
@@ -115,6 +119,59 @@
 
 Лимит общий с HTML-формой `/login`: переключение поверхности не обходит бюджет.
 `401` умышленно одинаков для «нет пользователя» и «неверный пароль».
+
+## `POST /api/v1/auth/register`
+
+Регистрация без автоматического входа (как HTML-форма: после успеха клиент
+идёт на логин). Тело: `{username, email, password}`.
+
+- `username` trim, непустой, ≤ 50 символов; `email` trim, непустой, содержит
+  `@`, ≤ 255; `password` непустой, ≥ 6 символов. Нарушение — `422 validation`
+  с `fields` (`username`, `email`, `password`).
+- `201 {"user": { … UserDto … }}` с ролью `user`, **без** `Set-Cookie`.
+- `409 conflict` — username или email уже заняты (общее сообщение, не говорит
+  что именно).
+- Лимит общий с `auth/login` и HTML-формами (`/login`, `/register`,
+  `/forgot-password`, `/reset-password`): `429 rate_limited` + `Retry-After`.
+- Ошибки: `400 invalid_json`, `409 conflict`, `415`, `422`, `429`.
+
+## `POST /api/v1/auth/forgot-password`
+
+Тело: `{"email": "…"}`.
+
+- `202 {"sent": true}` — запрос принят. Ответ одинаков для существующего и
+  неизвестного email (анти-энумерация); при существующем email создаётся
+  одноразовый токен на 1 час и ссылка уходит по настроенному каналу
+  (email через Resend или Telegram).
+- `503 unavailable` — нет ни одного канала доставки (Resend не настроен и
+  Telegram-бот недоступен).
+- `422 fields.email` — пустой email или не содержит `@` / длиннее 255.
+- `500 internal` — ошибка БД.
+- Ошибки: `400 invalid_json`, `415`, `422`, `429`, `503`.
+
+## `GET /api/v1/auth/reset-password?token=…`
+
+Проверка ссылки до показа формы нового пароля.
+
+- `200 {"valid": true}` — токен существует, не истёк и ещё не использован.
+- `422 fields.token` — токен отсутствует или пустой.
+- `400 invalid_token` — токен неизвестен, истёк или уже использован.
+- `400 invalid_query` — строка запроса не разбирается.
+- Ошибки: `422`, `400 invalid_token`, `400 invalid_query`, `429`.
+
+## `POST /api/v1/auth/reset-password`
+
+Тело: `{token, password, confirm_password}`.
+
+- `password` ≥ 6 символов, `confirm_password` совпадает с `password`, `token`
+  непустой; иначе `422 validation` с `fields` (`token`, `password`,
+  `confirm_password`).
+- `204` без тела — пароль изменён (Argon2); токен одноразовый (все токены
+  пользователя удалены), все сессии пользователя удалены. Клиент переходит
+  на `/login`.
+- `400 invalid_token` — ссылка неизвестна, истекла или уже использована.
+- Ошибки: `400 invalid_json`, `400 invalid_token`, `415`, `422`, `429`,
+  `500`.
 
 ## `POST /api/v1/auth/logout`
 

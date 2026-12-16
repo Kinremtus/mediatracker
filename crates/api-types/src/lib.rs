@@ -34,6 +34,10 @@ pub mod codes {
     pub const UPSTREAM_ERROR: &str = "upstream_error";
     /// The account is authenticated but its role may not call this endpoint.
     pub const FORBIDDEN: &str = "forbidden";
+    /// Password recovery has no configured delivery channel (email/Telegram).
+    pub const UNAVAILABLE: &str = "unavailable";
+    /// A password-reset link is unknown, expired or already used.
+    pub const INVALID_TOKEN: &str = "invalid_token";
     /// `Content-Type: application/json` was not sent.
     pub const UNSUPPORTED_MEDIA_TYPE: &str = "unsupported_media_type";
     /// Over the per-IP limit; `Retry-After` carries the wait in seconds.
@@ -144,6 +148,41 @@ pub struct BootstrapResponse {
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+}
+
+/// `POST /api/v1/auth/register` body. Deliberately no `Debug`: it carries the
+/// password.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterRequest {
+    pub username: String,
+    pub email: String,
+    pub password: String,
+}
+
+/// `POST /api/v1/auth/forgot-password` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgotPasswordRequest {
+    pub email: String,
+}
+
+/// `POST /api/v1/auth/reset-password` body. Deliberately no `Debug`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetPasswordRequest {
+    pub token: String,
+    pub password: String,
+    pub confirm_password: String,
+}
+
+/// `GET /api/v1/auth/reset-password?token=` response (`200`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResetTokenResponse {
+    pub valid: bool,
+}
+
+/// `POST /api/v1/auth/forgot-password` response (`202`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgotPasswordResponse {
+    pub sent: bool,
 }
 
 /// `POST /api/v1/auth/login` and `GET /api/v1/me` response.

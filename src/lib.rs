@@ -236,6 +236,12 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
     // leaking onto the HTML routes.
     let api_public_routes = Router::new()
         .route("/auth/login", post(api::auth::login))
+        .route("/auth/register", post(api::auth::register))
+        .route("/auth/forgot-password", post(api::auth::forgot_password))
+        .route(
+            "/auth/reset-password",
+            get(api::auth::validate_reset_token).post(api::auth::reset_password),
+        )
         .route_layer(from_fn_with_state(
             auth_limiter,
             api::rate_limit::api_rate_limit_middleware,
