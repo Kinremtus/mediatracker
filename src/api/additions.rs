@@ -1,5 +1,5 @@
 //! Game DLC / expansions (`/additions`): DB-first cache, one synchronous
-//! provider fetch (RAWG/IGDB) when the cache is empty, same as the HTML drawer.
+//! provider fetch (RAWG/IGDB) when the cache is empty.
 
 use axum::Json;
 use axum::extract::rejection::PathRejection;

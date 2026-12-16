@@ -206,7 +206,7 @@ impl TrackingService {
         // (see the SELECT in that fn) — we forgot it here, so an update on
         // any entry with a rating set would 500 with 'mismatched types'
         // even though the UPDATE itself succeeded. The 500 then caused
-        // htmx_update_tracking to issue a 303 Redirect, leaving UI and DB
+        // an update handler to leave UI and DB
         // inconsistent.
         qb.push(
             " RETURNING id, user_id, media_id, status, \

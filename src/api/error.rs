@@ -21,7 +21,7 @@ pub fn unauthorized() -> Response {
 
 /// `404` for a path that exists under `/api/v1` nowhere.
 ///
-/// Scoped by the `/api/v1` nest, so the HTML fallback keeps its own behaviour.
+/// Scoped by the `/api/v1` nest, so the SPA fallback never answers API paths.
 pub async fn not_found() -> Response {
     response(
         StatusCode::NOT_FOUND,

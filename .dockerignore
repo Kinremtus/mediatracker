@@ -5,11 +5,8 @@ target
 .idea
 *.md
 AGENTS.md
-# NOTE: do NOT exclude `tests/` — it contains integration
-# tests that `cargo test --test <name>` in the Dockerfile
-# needs to compile and run as a build-time gate. Excluding
-# this dir made cargo fail with "no test target named
-# `app_js_syntax` in default-run packages".
+# NOTE: do NOT exclude `tests/` — the release build runs lib tests and the
+# crate layout expects the standard test targets to exist.
 legacy-python
 frontend
 backend

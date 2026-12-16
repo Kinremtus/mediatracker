@@ -585,25 +585,150 @@ async fn unknown_api_paths_are_404_not_html_redirects() {
     reply.assert_no_redirect();
 }
 
-#[tokio::test]
-async fn html_routes_keep_redirecting_to_login() {
-    let ctx = common::TestContext::new().await;
-    let app = router(&ctx);
+fn spa_fixture_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("mediatracker-spa-{label}-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(dir.join("pkg")).expect("create spa fixture dir");
+    std::fs::write(
+        dir.join("index.html"),
+        "<!doctype html><title>MediaTracker SPA</title>",
+    )
+    .expect("write index fixture");
+    std::fs::write(dir.join("pkg/app.js"), "console.log('ok');").expect("write js fixture");
+    std::fs::write(dir.join("pkg/app.wasm"), b"\0asm\x01\0\0\0").expect("write wasm fixture");
+    dir
+}
 
-    let reply = send(&app, get("/")).await;
-    assert_eq!(reply.status, StatusCode::SEE_OTHER);
+#[tokio::test]
+async fn spa_hosting_serves_bundle_with_fallback_and_safe_paths() {
+    let ctx = common::TestContext::new().await;
+    let dir = spa_fixture_dir("serve");
+    let mut state = ctx.state.clone();
+    state.spa_dir = dir.clone();
+    let app = build_router(state, RouterLimiters::new(10, 30));
+
+    let root = send(&app, get("/")).await;
+    assert_eq!(root.status, StatusCode::OK);
+    assert_eq!(root.content_type(), "text/html; charset=utf-8");
+    assert!(String::from_utf8_lossy(&root.body).contains("MediaTracker SPA"));
     assert_eq!(
-        reply
-            .headers
-            .get(header::LOCATION)
+        root.headers
+            .get(header::CACHE_CONTROL)
             .and_then(|v| v.to_str().ok()),
-        Some("/login")
+        Some("no-cache")
+    );
+    let etag = root
+        .headers
+        .get(header::ETAG)
+        .and_then(|v| v.to_str().ok())
+        .expect("index has an ETag")
+        .to_string();
+    assert!(
+        root.headers.contains_key(header::CONTENT_SECURITY_POLICY),
+        "security headers cover the SPA fallback"
     );
 
-    // Same router, JSON surface: a 401 instead of the redirect above.
+    // Client-side routes fall back to index.html, query string or not.
+    for uri in [
+        "/tracking/manual",
+        "/register?x=1",
+        "/reset-password?token=abc",
+    ] {
+        let reply = send(&app, get(uri)).await;
+        assert_eq!(reply.status, StatusCode::OK, "{uri}");
+        assert!(
+            String::from_utf8_lossy(&reply.body).contains("MediaTracker SPA"),
+            "{uri}"
+        );
+    }
+
+    // Real bundle files keep their MIME types and conditional revalidation.
+    let js = send(&app, get("/pkg/app.js")).await;
+    assert_eq!(js.status, StatusCode::OK);
+    assert_eq!(js.content_type(), "text/javascript; charset=utf-8");
+    assert_eq!(js.body, b"console.log('ok');");
+    let wasm = send(&app, get("/pkg/app.wasm")).await;
+    assert_eq!(wasm.status, StatusCode::OK);
+    assert_eq!(wasm.content_type(), "application/wasm");
+    assert_eq!(wasm.body, b"\0asm\x01\0\0\0");
+
+    let head = send(
+        &app,
+        Request::builder()
+            .method("HEAD")
+            .uri("/pkg/app.js")
+            .body(Body::empty())
+            .expect("HEAD request"),
+    )
+    .await;
+    assert_eq!(head.status, StatusCode::OK);
+    assert!(head.body.is_empty());
+    assert_eq!(
+        head.headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("18")
+    );
+
+    let cached = send(
+        &app,
+        Request::builder()
+            .uri("/")
+            .header(header::IF_NONE_MATCH, etag)
+            .body(Body::empty())
+            .expect("conditional request"),
+    )
+    .await;
+    assert_eq!(cached.status, StatusCode::NOT_MODIFIED);
+    assert!(cached.body.is_empty());
+
+    // Missing assets, traversal and non-GET stay errors, never index.html.
+    let missing = send(&app, get("/pkg/missing.js")).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert!(!String::from_utf8_lossy(&missing.body).contains("MediaTracker SPA"));
+
+    for uri in ["/%2e%2e/Cargo.toml", "/pkg/%2e%2e/%2e%2e/Cargo.toml"] {
+        let reply = send(&app, get(uri)).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{uri}");
+    }
+
+    let old_api = send(&app, get("/api/some-old-html-route")).await;
+    assert_eq!(old_api.status, StatusCode::NOT_FOUND);
+    assert_eq!(old_api.error().error.code, codes::NOT_FOUND);
+
+    let post = send(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/tracking")
+            .body(Body::empty())
+            .expect("POST request"),
+    )
+    .await;
+    assert_eq!(post.status, StatusCode::METHOD_NOT_ALLOWED);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn spa_bundle_missing_answers_503_without_breaking_api() {
+    let ctx = common::TestContext::new().await;
+    let dir = std::env::temp_dir().join(format!("mediatracker-spa-empty-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create empty spa dir");
+    let mut state = ctx.state.clone();
+    state.spa_dir = dir.clone();
+    let app = build_router(state, RouterLimiters::new(10, 30));
+
+    let root = send(&app, get("/")).await;
+    assert_eq!(root.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(root.headers.contains_key(header::CONTENT_SECURITY_POLICY));
+
     let api = send(&app, get("/api/v1/me")).await;
     assert_eq!(api.status, StatusCode::UNAUTHORIZED);
     api.assert_no_redirect();
+    let health = send(&app, get("/health")).await;
+    assert_eq!(health.status, StatusCode::OK);
+
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[tokio::test]

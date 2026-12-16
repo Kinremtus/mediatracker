@@ -33,6 +33,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let resend_api_key = std::env::var("RESEND_API_KEY").unwrap_or_default();
     let email_from = std::env::var("EMAIL_FROM").unwrap_or_default();
     let app_base_url = std::env::var("APP_BASE_URL").unwrap_or_default();
+    // Built SPA bundle (index.html + pkg/*); default matches the image layout.
+    let spa_dir = std::env::var("SPA_DIR").unwrap_or_else(|_| "spa".to_string());
 
     // Initialize database and run migrations. The pool is built with explicit,
     // env-tunable limits so replicas do not exhaust Postgres connections.
@@ -49,12 +51,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &app_base_url,
         &comic_vine_api_key,
         &hardcover_api_key,
+        &spa_dir,
     )
     .await?;
     info!("Database connected and migrations applied");
 
     // Rate limiting only on brute-force-sensitive auth endpoints. Applied with
-    // `route_layer` so it never affects browsing or HTMX polling.
+    // `route_layer` so it never affects ordinary API traffic.
     let rate_limit_per_min: u32 = std::env::var("RATE_LIMIT_PER_MIN")
         .ok()
         .and_then(|v| v.trim().parse().ok())

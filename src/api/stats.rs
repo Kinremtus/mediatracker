@@ -1,12 +1,12 @@
 //! `GET /api/v1/stats`: the statistics page as raw data.
 //!
 //! Overview, raw activity days and per-title progress come straight from
-//! `StatsService`; the handler only computes the percentage slice the HTML
-//! page also computes and never returns the rendered heat-map HTML.
+//! `StatsService`; the handler only computes the percentage slice and totals.
 
 use axum::Json;
 use axum::extract::State;
 use axum::response::{IntoResponse, Response};
+use chrono::Datelike;
 use mediatracker_api_types::{
     ActivityDayDto, StatsOverviewDto, StatsResponse, StatusCountDto, TitleProgressDto,
 };
@@ -29,7 +29,8 @@ pub async fn stats(user: CurrentUser, State(state): State<AppState>) -> Response
         Err(e) => return error::internal("api stats: progress", e),
     };
 
-    let calendar = crate::utils::activity_calendar::build_activity_calendar(&activity_by_day);
+    let activity_total: i32 = activity_by_day.values().sum();
+    let activity_year = chrono::Utc::now().year();
 
     let status_counts: Vec<StatusCountDto> = overview
         .status_counts
@@ -60,8 +61,8 @@ pub async fn stats(user: CurrentUser, State(state): State<AppState>) -> Response
             status_counts,
         },
         activity,
-        activity_total: calendar.total_actions,
-        activity_year: calendar.year,
+        activity_total,
+        activity_year,
         progress: progress
             .into_iter()
             .map(|item| TitleProgressDto {

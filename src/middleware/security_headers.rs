@@ -18,12 +18,12 @@ use axum::{
     response::Response,
 };
 
-/// Content-Security-Policy matching the current HTMX + Alpine.js frontend.
+/// Content-Security-Policy for the same-origin SPA bundle plus image proxies.
 ///
-/// `script-src`/`style-src` allow inline code because the templates embed
-/// inline scripts and styles. Tighten these (nonce or externalise) once the
-/// templates no longer rely on them; that is a follow-up, not a P1 blocker.
-pub const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; font-src 'self' data:; connect-src 'self'";
+/// The bundle's `index.html` carries a small inline bootstrap script/style and
+/// compiles WebAssembly, so inline script/style and WASM execution are allowed;
+/// everything else stays first-party.
+pub const CONTENT_SECURITY_POLICY_VALUE: &str = "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; font-src 'self' data:; connect-src 'self'";
 
 /// Security headers and their values.
 fn security_header_pairs() -> [(HeaderName, &'static str); 6] {

@@ -2,7 +2,7 @@
 //!
 //! Mirrors the manga chapter pattern: the drawer section requests additions on
 //! reveal; the handler reads `game_additions` first and only calls the game
-//! provider when the cache is empty. See `routes::media::get_game_additions`.
+//! provider when the cache is empty. See `api::additions::list`.
 
 use crate::services::external::AdditionRow;
 use crate::services::external::igdb::IgdbService;

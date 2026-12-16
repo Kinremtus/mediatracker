@@ -6,6 +6,7 @@ pub mod middleware;
 pub mod models;
 pub mod routes;
 pub mod services;
+pub mod spa;
 pub mod utils;
 
 use std::time::Duration;
@@ -13,16 +14,11 @@ use std::time::Duration;
 use axum::Router;
 use axum::middleware::{from_fn, from_fn_with_state};
 use axum::routing::{get, post};
-use tower_http::services::ServeDir;
 
 use crate::app_state::AppState;
-use crate::middleware::auth_middleware;
-use crate::middleware::rate_limit::{RateLimiter, rate_limit_middleware};
+use crate::middleware::rate_limit::RateLimiter;
 use crate::middleware::security_headers::security_headers_middleware;
-use crate::routes::{
-    admin, auth, calendar, health_check, home, media, search, settings, source_image, stats,
-    tmdb_episodes, tmdb_image, tracking,
-};
+use crate::routes::{health_check, source_image, tmdb_image};
 
 /// In-memory per-IP limiters the router needs.
 ///
@@ -30,8 +26,7 @@ use crate::routes::{
 /// numbers are read from the environment in `main.rs` rather than baked in
 /// here.
 pub struct RouterLimiters {
-    /// Brute-force budget for login. The HTML and the JSON login share one
-    /// instance, so switching surfaces cannot dodge the limit.
+    /// Brute-force budget for the `/api/v1/auth/*` flows.
     pub auth: RateLimiter,
     /// More generous budget for routes that fan out to external providers.
     pub search: RateLimiter,
@@ -58,182 +53,18 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
         search: search_limiter,
     } = limiters;
 
-    let auth_post_routes = Router::new()
-        .route("/login", post(auth::post_login))
-        .route("/register", post(auth::post_register))
-        .route("/forgot-password", post(auth::post_forgot_password))
-        .route("/reset-password", post(auth::post_reset_password))
-        .route_layer(from_fn_with_state(
-            auth_limiter.clone(),
-            rate_limit_middleware,
-        ));
-
-    // Expensive fan-out routes share the search limiter; everything else keeps
-    // the plain auth-protected path.
-    let search_routes = Router::new()
-        .route("/search", get(search::get_search))
-        .route(
-            "/api/media/{provider}/{external_id}",
-            get(media::get_media_drawer_content),
-        )
-        .route(
-            "/api/manga/{provider}/{external_id}/chapters",
-            get(media::get_chapters),
-        )
-        .route_layer(from_fn_with_state(
-            search_limiter.clone(),
-            rate_limit_middleware,
-        ));
-
-    // Public routes
+    // Image proxies stay public (same-origin <img> requests, no session
+    // semantics; each keeps its own allowlist and timeout guards).
     let public_routes = Router::new()
         .route("/tmdb-image/{*path}", get(tmdb_image::get_tmdb_image))
         .route(
             "/src-image/{host}/{*path}",
             get(source_image::get_source_image),
-        )
-        .route("/login", get(auth::get_login))
-        .route("/register", get(auth::get_register))
-        .route("/forgot-password", get(auth::get_forgot_password))
-        .route("/reset-password", get(auth::get_reset_password))
-        .merge(auth_post_routes);
+        );
 
-    // Protected routes
-    let protected_routes = Router::new()
-        .route("/", get(home::get_home))
-        .route("/logout", axum::routing::post(home::post_logout))
-        .merge(search_routes)
-        .route(
-            "/media/{provider}/{external_id}",
-            get(media::get_media_detail),
-        )
-        .route(
-            "/api/anime/{provider}/{external_id}/episodes",
-            get(media::get_episodes),
-        )
-        .route(
-            "/api/anime/{provider}/{external_id}/episodes/{n}/watched",
-            axum::routing::post(media::set_episode_watched),
-        )
-        .route(
-            "/api/manga/{provider}/{external_id}/chapters/{n}/read",
-            axum::routing::post(media::set_chapter_read),
-        )
-        .route(
-            "/api/games/{provider}/{external_id}/additions",
-            get(media::get_game_additions),
-        )
-        .route(
-            "/api/tmdb/{external_id}/seasons",
-            get(tmdb_episodes::get_tmdb_seasons),
-        )
-        .route(
-            "/api/tmdb/{external_id}/seasons/{season_number}/watched",
-            axum::routing::post(tmdb_episodes::post_tmdb_season_watched),
-        )
-        .route(
-            "/api/tmdb/{external_id}/seasons/{season_number}/episodes",
-            get(tmdb_episodes::get_tmdb_episodes),
-        )
-        .route(
-            "/api/tmdb/{external_id}/seasons/{season_number}/episodes/{episode_number}/watched",
-            axum::routing::post(tmdb_episodes::set_tmdb_episode_watched),
-        )
-        .route(
-            "/tracking",
-            get(tracking::get_tracking_list).post(tracking::post_add_to_tracking),
-        )
-        .route(
-            "/tracking/manual",
-            get(tracking::get_manual_form).post(tracking::post_manual_add),
-        )
-        .route(
-            "/tracking/{id}",
-            axum::routing::post(tracking::post_update_tracking),
-        )
-        .route(
-            "/tracking/{id}/delete",
-            axum::routing::post(tracking::post_delete_tracking),
-        )
-        .route("/tracking/partial", get(tracking::htmx_tracking_partial))
-        .route(
-            "/tracking/{id}/htmx",
-            axum::routing::post(tracking::htmx_update_tracking),
-        )
-        .route(
-            "/tracking/{id}/progress-row",
-            get(tracking::get_progress_row),
-        )
-        .route(
-            "/tracking/{id}/htmx/delete",
-            axum::routing::post(tracking::htmx_delete_tracking),
-        )
-        .route("/calendar", get(calendar::get_calendar))
-        .route("/stats", get(stats::get_stats))
-        .route("/settings", get(settings::get_settings))
-        .route(
-            "/settings/profile",
-            axum::routing::post(settings::post_profile),
-        )
-        .route(
-            "/settings/password",
-            axum::routing::post(settings::post_password),
-        )
-        .route(
-            "/settings/delete-account",
-            axum::routing::post(settings::post_delete_account),
-        )
-        .route(
-            "/settings/profile/htmx",
-            axum::routing::post(settings::htmx_update_profile),
-        )
-        .route(
-            "/settings/password/htmx",
-            axum::routing::post(settings::htmx_update_password),
-        )
-        .route(
-            "/settings/telegram/htmx",
-            axum::routing::post(settings::htmx_save_telegram_chat_id),
-        )
-        .route(
-            "/settings/telegram/test",
-            axum::routing::post(settings::htmx_test_telegram),
-        )
-        .route("/admin", get(admin::get_admin_panel))
-        .route(
-            "/admin/refresh-details",
-            axum::routing::post(admin::post_refresh_details),
-        )
-        .route(
-            "/admin/enrich-chapters",
-            axum::routing::post(admin::post_enrich_chapters),
-        )
-        .route(
-            "/admin/chapters/manual",
-            axum::routing::post(admin::post_chapter_manual),
-        )
-        .route(
-            "/admin/chapters/reset",
-            axum::routing::post(admin::post_chapter_reset),
-        )
-        .route(
-            "/admin/chapters/bind",
-            axum::routing::post(admin::post_chapter_bind),
-        )
-        .route(
-            "/admin/chapters/unbind",
-            axum::routing::post(admin::post_chapter_unbind),
-        )
-        .route(
-            "/admin/chapters/refresh",
-            axum::routing::post(admin::post_chapter_refresh),
-        )
-        .layer(from_fn_with_state(state.clone(), auth_middleware));
-
-    // `/api/v1` is its own nested surface: JSON login shares the auth limiter,
-    // the protected tree rejects with 401 JSON instead of a redirect to
-    // `/login`, and the 404 also speaks JSON. Nesting keeps that fallback from
-    // leaking onto the HTML routes.
+    // `/api/v1` is its own nested surface: public auth routes share the auth
+    // limiter, the protected tree rejects with 401 JSON, and the 404 also
+    // speaks JSON. Nesting keeps that fallback from leaking onto the SPA.
     let api_public_routes = Router::new()
         .route("/auth/login", post(api::auth::login))
         .route("/auth/register", post(api::auth::register))
@@ -327,8 +158,7 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
         )
         .route_layer(from_fn_with_state(state.clone(), api::api_auth_middleware));
 
-    // Search fans out to providers, so it shares the search limiter with the
-    // HTML page (an API client cannot dodge the budget by switching surfaces).
+    // Search fans out to providers, so it has its own per-IP limiter.
     let api_search_routes = Router::new()
         .route("/search", get(api::search::search))
         .route_layer(from_fn_with_state(state.clone(), api::api_auth_middleware))
@@ -350,9 +180,8 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
     let app = Router::new()
         .route("/health", get(health_check))
         .merge(public_routes)
-        .merge(protected_routes)
         .nest("/api/v1", api_routes)
-        .nest_service("/static", ServeDir::new("static"))
+        .fallback(crate::spa::serve)
         // Last-resort bound on any handler (below Cloudflare's 100 s): a stuck
         // upstream chain must not pin a worker past the client's patience.
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(

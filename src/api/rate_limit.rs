@@ -1,9 +1,5 @@
-//! Per-IP limiting for the JSON login, with the shared envelope on `429`.
-//!
-//! The HTML handler keeps `middleware::rate_limit_middleware`; the only reason
-//! this twin exists is the response body: a JSON client must be able to parse
-//! the `429` like any other error. The limiter itself is the same
-//! [`RateLimiter`], so the policy has one implementation.
+//! Per-IP limiting for public auth/search API routes, with the JSON envelope
+//! on `429` + `Retry-After`. The limiter itself is [`RateLimiter`].
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header::RETRY_AFTER};

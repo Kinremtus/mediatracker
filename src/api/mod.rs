@@ -1,9 +1,8 @@
-//! JSON `/api/v1` surface.
+//! JSON `/api/v1` surface — the only data API of the server.
 //!
-//! Deliberately additive: the HTML routes keep their middleware, templates and
-//! `/login` redirects untouched. These handlers expose the same services over
-//! a JSON contract — one error envelope, `401` instead of a redirect, `422`
-//! with field names, and `429` with `Retry-After`.
+//! Handlers expose the services over one contract: a single error envelope,
+//! `401` JSON responses (no redirects), `422` with field names, and `429` with
+//! `Retry-After`. The browser SPA is served separately by [`crate::spa`].
 
 pub mod account;
 pub mod additions;
@@ -52,11 +51,11 @@ pub(crate) async fn find_local_media(
     Ok(crate::services::search_catalog::find_item(&state.db, provider, external_id).await?)
 }
 
-/// Authenticate `/api/v1` requests with the same `session_id` cookie the HTML
-/// pages use, but reject with `401` JSON instead of redirecting to `/login`.
+/// Authenticate `/api/v1` requests with the `session_id` cookie, rejecting
+/// with `401` JSON on a missing/unknown/expired session.
 ///
-/// A redirect is worse than useless for a JSON client: `fetch` follows it,
-/// receives the login page with `200 OK` and treats HTML as data.
+/// A redirect would be worse than useless for a JSON client: `fetch` follows
+/// it, receives HTML with `200 OK` and treats it as data.
 pub async fn api_auth_middleware(
     State(state): State<AppState>,
     mut req: Request,

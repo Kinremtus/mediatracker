@@ -1,5 +1,3 @@
-pub mod activity_calendar;
-
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::response::Response;

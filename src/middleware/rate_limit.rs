@@ -9,13 +9,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::{
-    extract::{Request, State},
-    http::{HeaderValue, StatusCode, header::RETRY_AFTER},
-    middleware::Next,
-    response::{IntoResponse, Response},
-};
-
 /// Fixed-window rate limiter keyed by client IP.
 ///
 /// Each key gets its own window that starts on the first request and lasts
@@ -77,29 +70,6 @@ impl RateLimiter {
         window.count += 1;
         Ok(())
     }
-}
-
-/// Axum middleware that rejects requests over the per-IP limit with `429`.
-///
-/// Apply it to the auth routes only (via [`axum::Router::route_layer`]): a
-/// global limit would break HTMX polling and normal browsing.
-pub async fn rate_limit_middleware(
-    State(limiter): State<RateLimiter>,
-    req: Request,
-    next: Next,
-) -> Response {
-    let key = crate::utils::client_ip(req.headers(), None).unwrap_or_else(|| "unknown".to_string());
-
-    if let Err(retry_after) = limiter.check(&key) {
-        let secs = retry_after.as_secs().max(1);
-        let mut response = StatusCode::TOO_MANY_REQUESTS.into_response();
-        if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
-            response.headers_mut().insert(RETRY_AFTER, value);
-        }
-        return response;
-    }
-
-    next.run(req).await
 }
 
 #[cfg(test)]

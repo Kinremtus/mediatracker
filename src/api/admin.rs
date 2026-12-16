@@ -1,9 +1,8 @@
 //! Admin chapter panel (`/api/v1/admin/*`): `admin` or `moderator` only.
 //!
-//! The search and the five chapter actions reuse the HTML admin handlers'
-//! services. Mutations answer `204` and the client re-reads
-//! `GET /api/v1/admin/items?q=` - without `q` the list is empty by design, the
-//! same as the HTML search.
+//! The search and the five chapter actions reuse the shared admin services.
+//! Mutations answer `204` and the client re-reads `GET /api/v1/admin/items?q=` -
+//! without `q` the list is empty by design.
 
 use std::collections::BTreeMap;
 

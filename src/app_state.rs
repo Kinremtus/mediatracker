@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use sqlx::PgPool;
@@ -84,6 +85,8 @@ pub struct AppState {
     pub metrics_handle: MetricsHandle,
     /// Postgres-backed registry of admin background jobs (`/api/v1/jobs/{id}`).
     pub jobs: JobRegistry,
+    /// Directory of the staged SPA bundle (`SPA_DIR`, `spa/` in the image).
+    pub spa_dir: PathBuf,
 }
 
 impl AppState {
@@ -100,6 +103,7 @@ impl AppState {
         app_base_url: &str,
         comic_vine_api_key: &str,
         hardcover_api_key: &str,
+        spa_dir: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let db = build_pool(database_url).await?;
         Self::from_pool(
@@ -114,6 +118,7 @@ impl AppState {
             app_base_url,
             comic_vine_api_key,
             hardcover_api_key,
+            spa_dir,
         )
         .await
     }
@@ -135,6 +140,7 @@ impl AppState {
         app_base_url: &str,
         comic_vine_api_key: &str,
         hardcover_api_key: &str,
+        spa_dir: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         sqlx::migrate!("./migrations").run(&db).await?;
         let http_client = crate::services::external::http_client();
@@ -166,6 +172,7 @@ impl AppState {
         );
         let metrics_handle = crate::metrics::init_metrics();
         let jobs = JobRegistry::new(db.clone());
+        let spa_dir = PathBuf::from(if spa_dir.is_empty() { "spa" } else { spa_dir });
         Ok(Self {
             db,
             http_client,
@@ -191,6 +198,7 @@ impl AppState {
             password_reset,
             metrics_handle,
             jobs,
+            spa_dir,
         })
     }
 }

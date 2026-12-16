@@ -21,14 +21,32 @@
 
 ## Общее
 
-- База: `/api/v1`, same-origin. CORS нет.
-- Cookie сессии — та же, что у HTML: `session_id`, `HttpOnly; Secure;
-  SameSite=Lax; Path=/; Max-Age=2592000`. Cookie, выданная `/login`,
-  аутентифицирует `/api/v1`, и наоборот.
-- Без валидной сессии защищённые ручки отвечают `401`, **не** редиректом.
-  HTML-страницы по-прежнему отвечают `303 → /login`.
+- База: `/api/v1`, same-origin. CORS нет; вся UI-поверхность — SPA-бандл с
+  того же origin.
+- Сессия — cookie `session_id`: `HttpOnly; Secure; SameSite=Lax; Path=/;
+  Max-Age=2592000`; её выдают `auth/login`, проверяют все защищённые ручки.
+- Без валидной сессии защищённые ручки отвечают `401` JSON, **не**
+  редиректом.
 - Тело запроса: `Content-Type: application/json`. Иначе `415`.
 - Неизвестный путь под `/api/v1`: `404` в том же конверте ошибки.
+
+### Раздача SPA
+
+- Бандл лежит в `SPA_DIR` (по умолчанию `spa`; в образе `/app/spa`):
+  `index.html` и `pkg/mediatracker_ui_web.js`, `pkg/mediatracker_ui_web_bg.wasm`.
+- `GET /` и любой GET/HEAD путь без расширения вне `/api/*`, `/health`,
+  `/metrics`, `/tmdb-image/*`, `/src-image/*` отдают `index.html` (history
+  fallback для клиентских маршрутов `/login`, `/tracking/manual`, …).
+- Файлы бандла: `Cache-Control: no-cache` + `ETag`; `If-None-Match` даёт `304`.
+  `pkg/*.wasm` отдаётся как `application/wasm`, JS — `text/javascript`.
+- Отсутствующий файл с расширением (`/pkg/missing.js`, `/favicon.ico`) — `404`
+  (не `index.html`); попытка выйти из `SPA_DIR` (`..`, скрытые сегменты) —
+  `404`; не-GET/HEAD — `405`; если `index.html` нет — `503`.
+- Старые `/api/*` пути удалены и отвечают `404 not_found` в JSON-конверте.
+- Все ответы (включая SPA и прокси картинок) несут `Content-Security-Policy`
+  (`script-src`/`style-src` с `'unsafe-inline'` для bootstrap `index.html`,
+  `'wasm-unsafe-eval'`), `X-Content-Type-Options`, `X-Frame-Options`,
+  `Referrer-Policy`, `Strict-Transport-Security`, `Permissions-Policy`.
 
 ## Ошибки
 
@@ -117,13 +135,14 @@
 | 422 | пустые `username`/`password` или отсутствует поле; в `fields` — имена |
 | 429 | больше `RATE_LIMIT_PER_MIN` попыток с одного IP в минуту |
 
-Лимит общий с HTML-формой `/login`: переключение поверхности не обходит бюджет.
-`401` умышленно одинаков для «нет пользователя» и «неверный пароль».
+Лимит общий с остальными публичными `auth/*` ручками (register, forgot,
+reset): `429` + `Retry-After`. `401` умышленно одинаков для «нет пользователя»
+и «неверный пароль».
 
 ## `POST /api/v1/auth/register`
 
-Регистрация без автоматического входа (как HTML-форма: после успеха клиент
-идёт на логин). Тело: `{username, email, password}`.
+Регистрация без автоматического входа: после успеха клиент идёт на логин.
+Тело: `{username, email, password}`.
 
 - `username` trim, непустой, ≤ 50 символов; `email` trim, непустой, содержит
   `@`, ≤ 255; `password` непустой, ≥ 6 символов. Нарушение — `422 validation`
@@ -131,8 +150,8 @@
 - `201 {"user": { … UserDto … }}` с ролью `user`, **без** `Set-Cookie`.
 - `409 conflict` — username или email уже заняты (общее сообщение, не говорит
   что именно).
-- Лимит общий с `auth/login` и HTML-формами (`/login`, `/register`,
-  `/forgot-password`, `/reset-password`): `429 rate_limited` + `Retry-After`.
+- Лимит общий с `auth/login`, `auth/forgot-password` и `auth/reset-password`:
+  `429 rate_limited` + `Retry-After`.
 - Ошибки: `400 invalid_json`, `409 conflict`, `415`, `422`, `429`.
 
 ## `POST /api/v1/auth/forgot-password`
@@ -296,9 +315,8 @@ SameSite=Lax; Max-Age=0`. Сессия удаляется на сервере д
 
 ## `GET /api/v1/search?q=&type=&page=`
 
-Поиск по каталогу, всегда в разрезе одного типа. В отличие от HTML-страницы,
-и `q`, и `type` **обязательны**: без них `422` с `fields`, а не «выберите
-категорию». `page` — с 1, размер страницы фиксирован (24), `page` клампится в
+Поиск по каталогу, всегда в разрезе одного типа. И `q`, и `type`
+**обязательны**: без них `422` с `fields`. `page` — с 1, размер страницы фиксирован (24), `page` клампится в
 `1..=total_pages`; пустой результат — одна страница.
 
 ```json
@@ -332,8 +350,8 @@ SameSite=Lax; Max-Age=0`. Сессия удаляется на сервере д
   `provider/external_id`.
 - `description` очищен (без провайдерных футеров и markdown-ссылок), может
   быть `null`.
-- Ручка делит rate limit с HTML-страницей `/search` (тот же счётчик на IP):
-  `429` + `Retry-After`.
+- Отдельный rate limit на поиск (счётчик на IP в памяти реплики): `429` +
+  `Retry-After`.
 - Ошибки: `401`; `422` на пустой `q` / неизвестный `type`; `400 invalid_query`;
   `429`.
 
@@ -395,9 +413,8 @@ GET. Если ни строки, ни каталога нет — `404`.
 
 - `provider`, `external_id`, `media_type` обязательны; `media_type` — ключ из 14;
   `status` — ключ из 5, по умолчанию `planned`.
-- `201` — запись создана; `200` — тайтл уже был в списке, статус обновлён (та
-  же семантика, что у HTML-формы). Тело — `TrackingItem` (с посчитанным
-  `bonus`).
+- `201` — запись создана; `200` — тайтл уже был в списке, статус обновлён.
+  Тело — `TrackingItem` (с посчитанным `bonus`).
 - `404` — тайтла нет ни в `media_items`, ни в каталоге (живого резолва нет).
 - `422` с `fields` — пустые/неизвестные значения или `media_type` не совпадает
   с типом сохранённого тайтла. Отсутствующие в теле поля ловит serde: тоже
@@ -410,7 +427,7 @@ GET. Если ни строки, ни каталога нет — `404`.
 
 Каталог эпизодов аниме (ключ хранения — MAL id, независимо от провайдера
 тайтла). Если строк в БД нет — одна синхронная попытка загрузки с Jikan, затем
-синтетические строки из `media.episodes`, как в HTML-drawer'е.
+синтетические строки из `media.episodes`.
 
 ```json
 {
@@ -428,7 +445,7 @@ GET. Если ни строки, ни каталога нет — `404`.
 
 ## `POST /api/v1/media/{provider}/{external_id}/episodes/{number}/watched`
 
-Тело: `{"watched": true}`. Bulk-fill как в HTML: `watched=true` для N отмечает
+Тело: `{"watched": true}`. Bulk-fill: `watched=true` для N отмечает
 `1..N`, `false` снимает `N..max`. После переключения `tracking_entries.progress`
 синхронизируется с максимальным просмотренным.
 
@@ -511,8 +528,8 @@ GET. Если ни строки, ни каталога нет — `404`.
 
 - `kind`: `episode` или `premiere`; у премьеры `season_number`/`episode_number`
   — `null`, `date` — дата премьеры или `null` (секция «в течение года»).
-- Первый запрос может обновлять фид (Shikimori) — как HTML-страница; ошибка
-  обновления не валит запрос, календарь отдаётся из того, что есть.
+- Первый запрос может обновлять фид (Shikimori); ошибка обновления не валит
+  запрос, календарь отдаётся из того, что есть.
 - Ошибки: `401`; `422` с `fields`; `400 invalid_query`.
 
 ## `GET /api/v1/stats`
@@ -535,7 +552,7 @@ GET. Если ни строки, ни каталога нет — `404`.
 ```
 
 - `activity` — только дни хотя бы с одним действием, по возрастанию даты (без
-  дозаполнения пропусков и без HTML heat-map).
+  дозаполнения пропусков).
 - `percentage` в `status_counts` — доля от `total_titles` (целые проценты).
 - Ошибки: `401`.
 
@@ -590,8 +607,8 @@ playtime_hours?}`.
 
 - `title` непустой (≤ 500); `media_type` — ключ из 14; `status` по умолчанию
   `planned`; числа не отрицательные. Нарушение — `422` с `fields`.
-- Метрики, не относящиеся к выбранному типу, **отбрасываются** (как в
-  HTML-форме): `episodes` у `book` не сохранится.
+- Метрики, не относящиеся к выбранному типу, **отбрасываются**: `episodes` у
+  `book` не сохранится.
 - `201` + `TrackingItem` (`provider: "manual"`, `external_id` — UUID).
 - `409 conflict` — тайтл с таким названием и типом уже есть; в `message`
   указан `provider/external_id` существующего.
@@ -659,7 +676,7 @@ playtime_hours?}`.
 
 ## `POST /api/v1/media/tmdb/{external_id}/seasons/{season}/episodes/{episode}/watched`
 
-Тело: `{"watched": bool}`. Bulk-fill, как у HTML-drawer'а и MAL-эпизодов:
+Тело: `{"watched": bool}`. Bulk-fill, как у MAL-эпизодов:
 `watched: true` для эпизода N отмечает `1..N` сезона; `false` снимает `N..max`.
 
 Ответ `200`: `{"episode": {…TmdbEpisode…}, "season": {…Season…}, "watched":
@@ -722,8 +739,7 @@ fields.source`/`fields.source_id`; `404`; `403`.
   умолчанию 50). Строки с `provider='manual'` в выборку не попадают.
 - `202 {"job_id": "<uuid>", "total": 3}` — задача принята; `total` — число
   строк в выборке (может быть 0).
-- `409 conflict` — такая задача уже выполняется в этом процессе (single-flight,
-  как в HTML-панели).
+- `409 conflict` — такая задача уже выполняется в этом процессе (single-flight).
 - Фоновая задача идёт с паузой 1 с на запись; прогресс и итог смотрите через
   `GET /api/v1/jobs/{job_id}`.
 - Ошибки: `400 invalid_json`, `401`, `403 forbidden`, `409 conflict`, `415`,
@@ -800,13 +816,9 @@ DLC/дополнения игры. DB-first: если кэш `game_additions` п
   `null`.
 - Ошибки: `401`, `400 invalid_path`, `500 internal`.
 
-## Чего пока нет
+## Ограничения
 
-Хостинг SPA-бандла.
-CSRF-токена нет (`SameSite=Lax` + только GET/login/logout/tracking).
-Сессия фиксированная, 30 дней, без продления. Rate limit считается в памяти
-процесса, то есть умножается на число реплик.
-
-Эндпоинты, которые появятся дальше, описаны в
-`docs/research/ui-migration/BACKEND-CONTRACT.md` §9.2; их форма там —
-предложение, а не обещание.
+CSRF-токена нет (расчёт на `SameSite=Lax` и same-origin). Сессия фиксированная,
+30 дней, без продления. Rate limit считается в памяти процесса, то есть
+умножается на число реплик. `user_agent`/`ip` сессии сохраняются, но не
+используются для привязки.

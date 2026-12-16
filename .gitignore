@@ -39,3 +39,7 @@ terraform/**/*.tfstate.backup
 **/.terraform/
 thoughts/
 .harness-memory/
+
+# SPA bundle staged into the Docker build context by CI (never committed)
+/spa/*
+!/spa/.gitkeep

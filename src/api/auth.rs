@@ -1,7 +1,8 @@
 //! `POST /api/v1/auth/login` and `POST /api/v1/auth/logout`.
 //!
-//! Both reuse [`crate::services::auth::AuthService`]; the only differences from
-//! the HTML handlers are the response shape and the status codes.
+//! Auth flows reuse [`crate::services::auth::AuthService`] and
+//! [`crate::services::password_reset::PasswordResetService`] over the JSON
+//! envelope; the SPA calls them directly.
 
 use std::collections::BTreeMap;
 
@@ -23,12 +24,10 @@ use crate::middleware::CurrentUser;
 use crate::models::user::CreateUser;
 use crate::services::password_reset::ResetError;
 
-/// Session lifetime, matching the cookie the HTML login sets (30 days).
+/// Session lifetime (30 days).
 const SESSION_MAX_AGE_SECS: &str = "2592000";
 
-/// The exact `session_id` cookie the HTML login writes. The API must be
-/// interchangeable with the pages: a cookie issued here has to authenticate
-/// `/tracking` and one issued by `/login` has to authenticate `/api/v1`.
+/// The `session_id` cookie: API auth and the SPA share one session source.
 fn session_cookie(token: &str) -> String {
     format!(
         "session_id={token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age={SESSION_MAX_AGE_SECS}"
@@ -72,8 +71,7 @@ pub async fn login(
         );
     }
 
-    // Real client IP behind Cloudflare/Traefik, exactly as the HTML login
-    // resolves it, so both share one brute-force budget per address.
+    // Real client IP behind Cloudflare/Traefik for the per-address limit.
     let user_agent = headers
         .get(USER_AGENT)
         .and_then(|value| value.to_str().ok());
@@ -171,8 +169,8 @@ fn is_duplicate_account(error: &anyhow::Error) -> bool {
 
 /// `POST /api/v1/auth/register` → `201 {"user":{...}}` without a cookie.
 ///
-/// Mirrors the HTML form: the client goes to `/login` afterwards, so
-/// registration never creates a session. Duplicates are a generic
+/// The client goes to `/login` afterwards, so registration never creates a
+/// session. Duplicates are a generic
 /// `409 conflict`; blank or malformed fields are `422 fields`.
 pub async fn register(
     State(state): State<AppState>,
@@ -230,8 +228,8 @@ pub async fn register(
 /// `POST /api/v1/auth/forgot-password` → `202 {"sent":true}`.
 ///
 /// The answer is identical for an existing and an unknown email (anti-
-/// enumeration), matching the HTML handler. Without any delivery channel the
-/// service answers `503 unavailable`; an empty/malformed email is `422`.
+/// enumeration). Without any delivery channel the service answers
+/// `503 unavailable`; an empty/malformed email is `422`.
 pub async fn forgot_password(
     State(state): State<AppState>,
     payload: Result<Json<ForgotPasswordRequest>, JsonRejection>,

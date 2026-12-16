@@ -14,7 +14,7 @@ Keep a personal log of everything you watch, read, and play in one place.
 - **Search** — unified search across all media types
 - **Themes** — light, graphite, dark mode
 - **Session-based auth** — Argon2 password hashing, PostgreSQL sessions
-- **HTMX-driven UI** — fast, no full page reloads
+- **Browser SPA** — a Rust/WASM client on `ui-core` (private repo `mediatracker-ui`) talks to the same-origin JSON API
 - **GitOps deployment** — the image is built by CI and rolled out to k3s with Helm
 - **Statistics** — track your consumption over time
 
@@ -25,8 +25,8 @@ Keep a personal log of everything you watch, read, and play in one place.
 | Language | Rust 1.95 |
 | Web framework | Axum 0.8 |
 | Database | PostgreSQL 17 via SQLx 0.8 |
-| Templates | Askama 0.16 |
-| Frontend | HTMX + Alpine.js |
+| API | JSON `/api/v1` (DTOs in `crates/api-types`) |
+| Frontend | Browser SPA (Rust/WASM on `ui-core`, private repo `mediatracker-ui`) |
 | Auth | Argon2, session-based (PostgreSQL) |
 | Container | Docker (multi-stage build) |
 | Runtime | Kubernetes (k3s) + Helm |
@@ -44,11 +44,20 @@ cp .env.example .env   # DATABASE_URL, COOKIE_SECRET, provider keys
 cargo run              # requires a reachable PostgreSQL 17
 ```
 
-The app listens on `http://localhost:8080`.
+The app listens on `http://localhost:8080` and serves `/api/v1`, `/health`, image
+proxies and the staged SPA bundle.
 
-Static assets are served by the application itself — nginx is no longer part of
-the stack. Browsers revalidate them on every request through `ETag` /
-`Last-Modified`, so no cache-busting query strings are needed.
+The browser client lives in the private `mediatracker-ui` repository. Its build
+output (`index.html`, `pkg/*.js`, `pkg/*.wasm`) is not committed here: either
+point `SPA_DIR` at a local client build (for example
+`/path/to/mediatracker-ui/client/web/www`) or stage it into the gitignored `spa/`
+directory. Without `index.html` the server answers `503` on `/`, while
+`/api/v1` keeps working.
+
+The bundle is served with `Cache-Control: no-cache` + `ETag` (304 on
+`If-None-Match`) and history fallback to `index.html` for client routes; missing
+files with an extension and old `/api/*` paths answer `404`, never HTML. The
+contract is documented in [`docs/API-V1-CONTRACT.md`](docs/API-V1-CONTRACT.md).
 
 ### Environment Variables
 
@@ -66,6 +75,7 @@ the stack. Browsers revalidate them on every request through `ETag` /
 | `HARDCOVER_API_KEY` | No | — | Book metadata via Hardcover |
 | `MANGAUPDATES_API_KEY` | No | — | For manga metadata |
 | `COMIC_VINE_API_KEY` | No | — | For western comic metadata (Comic Vine) |
+| `SPA_DIR` | No | `spa` | Directory with the built SPA bundle (`index.html`, `pkg/*`) |
 
 AniList and MangaDex need no API key. MangaDex is a fallback provider in the
 manga chain and also enriches chapter titles; AniList is the last-resort
@@ -88,42 +98,49 @@ chart, with the image pinned by digest. Monitoring is applied separately from
 ## Architecture
 
 ```
-+---------+   +-------------+   +----------+   +-----------+
-| Browser |-->| Cloudflare  |-->| Traefik  |-->|   Axum    |
-| (HTMX)  |   |   Tunnel    |   | ingress  |   |  server   |
-+---------+   +-------------+   +----------+   +-----+-----+
-                                                     |
-                                              +------v-------+
-                                              |  PostgreSQL  |
-                                              | (StatefulSet)|
-                                              +------+-------+
-                                                     |
-                                              +------v-------+
-                                              |   External   |
-                                              |   Providers  |
-                                              +--------------+
++---------+   +-------------+   +----------+   +-------------------+
+| Browser |-->| Cloudflare  |-->| Traefik  |-->|     Axum          |
+| (SPA)   |   |   Tunnel    |   | ingress  |   | /api/v1 + bundle  |
++---------+   +-------------+   +----------+   +--------+----------+
+                                                       |
+                                                +------v-------+
+                                                |  PostgreSQL  |
+                                                | (StatefulSet)|
+                                                +------+-------+
+                                                       |
+                                                +------v-------+
+                                                |   External   |
+                                                |   Providers  |
+                                                +--------------+
 ```
 
 ## Project Structure
 
 ```
 ├── src/
-│   ├── routes/         # HTTP handlers (media, auth, tracking, admin, …)
+│   ├── api/            # JSON /api/v1 handlers (auth, tracking, media, admin, jobs, …)
+│   ├── routes/         # Shared helpers + health check + image proxies
 │   ├── services/
 │   │   ├── external/   # Provider clients (TMDB, Shikimori, MAL, IGDB, …)
 │   │   └── notifications/ # Telegram bot
+│   ├── spa.rs          # SPA static hosting: SPA_DIR, history fallback, ETag/no-cache
 │   ├── models/         # Database models
-│   ├── middleware/     # Auth, sessions, security headers, rate limiting
+│   ├── middleware/     # Sessions, security headers, rate limiters
 │   └── bin/            # One-off backfill utilities
-├── terraform/          # Infrastructure as Code (Cloudflare, VULTR, monitoring)
-├── templates/          # Askama HTML templates
+├── crates/api-types/   # Wire DTOs/error envelope shared by API tests
+├── spa/                # Gitignored staging dir for the built SPA bundle (.gitkeep only)
 ├── migrations/         # SQLx migrations, applied automatically on startup
-├── static/             # CSS, JS, images (served by the app, ETag revalidation)
 ├── k8s/                # Manifests applied by CI (ingress, backup, cloudflared)
 ├── chart/              # Helm chart (app, postgres, PDB, network policies)
 ├── scripts/            # Backup, restore, backfill and deploy helpers
+├── terraform/          # Infrastructure as Code (Cloudflare, VULTR, monitoring)
 └── thoughts/           # Design docs, plans and session ledgers
 ```
+
+The private client (`mediatracker-ui`, Rust/WASM on `ui-core`) is built only on
+the self-hosted runner during deploy: `stage-spa.sh` copies the compiled bundle
+into `spa/` before the Docker build, so no client or framework source is committed
+to this public repository.
 
 ## Backups
 

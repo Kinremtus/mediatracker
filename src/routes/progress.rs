@@ -1,19 +1,5 @@
-//! Shared view model for the drawer's "Мой прогресс" row.
-//!
-//! The media drawer (`media.rs`) and the HTMX tracking endpoints
-//! (`tracking.rs`) both render — and therefore both have to *compute* — the
-//! same `[−]  N / M unit  [+1]` line. Keeping that arithmetic in one place is
-//! what guarantees the `+`/`−` buttons stay in sync with the value after an
-//! increment or decrement.
-//!
-//! Before this module existed the drawer initially rendered the buttons on the
-//! server, but `afterProgressChange()` in `app.js` only knew how to *remove*
-//! buttons client-side. So decrementing to zero removed `−` permanently and
-//! stepping back up never recreated `+1` (and symmetrically for the other
-//! button) until the drawer was closed and reopened. Rendering the row from
-//! the server on every change removes that asymmetry entirely.
+//! Progress-row arithmetic shared by the API DTOs and the drawer model.
 
-use askama::Template;
 use uuid::Uuid;
 
 use crate::models::tracking_entry::TrackingEntryWithMedia;
@@ -41,12 +27,8 @@ fn supports_progress(media_type: &str) -> bool {
     PROGRESS_MEDIA_TYPES.contains(&media_type)
 }
 
-/// Everything `templates/partials/_progress_row.html` needs to render.
-///
-/// The same struct doubles as the Askama template context, so the drawer
-/// (via `{% include %}`) and the HTMX endpoint render byte-identical rows.
-#[derive(Debug, Clone, PartialEq, Eq, Template)]
-#[template(path = "partials/_progress_row.html")]
+/// The progress counter as `/api/v1` exposes it (`value/total/unit` bounds).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressRow {
     /// Tracking entry id — baked into the `hx-post` URLs.
     pub tid: Uuid,

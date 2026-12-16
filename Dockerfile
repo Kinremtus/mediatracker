@@ -34,8 +34,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cp /app/target/release/healthcheck /app/healthcheck && \
     cp /app/target/release/backfill_anime /app/backfill_anime && \
     cp /app/target/release/backfill_chapters /app/backfill_chapters && \
-    cargo test --release --lib && \
-    cargo test --release --test app_js_syntax
+    cargo test --release --lib
 
 # Runtime stage: distroless — no shell, no apt, no curl
 FROM gcr.io/distroless/cc:nonroot
@@ -44,7 +43,9 @@ COPY --from=builder --chown=65532:65532 /app/mediatracker /app/mediatracker
 COPY --from=builder --chown=65532:65532 /app/healthcheck /app/healthcheck
 COPY --from=builder --chown=65532:65532 /app/backfill_anime /app/backfill_anime
 COPY --from=builder --chown=65532:65532 /app/backfill_chapters /app/backfill_chapters
-COPY --from=builder --chown=65532:65532 /app/static /app/static
+# SPA bundle: index.html + pkg/*; CI stages it into the build context before
+# `docker build`. The directory is served from SPA_DIR (default `spa` under WORKDIR).
+COPY --from=builder --chown=65532:65532 /app/spa /app/spa
 COPY --from=builder --chown=65532:65532 /app/migrations /app/migrations
 EXPOSE 8080
 CMD ["./mediatracker"]
