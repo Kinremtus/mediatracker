@@ -18,6 +18,7 @@ use crate::services::external::openlibrary::OpenLibraryService;
 use crate::services::external::rawg::RawgService;
 use crate::services::external::shikimori::ShikimoriService;
 use crate::services::external::tmdb::TmdbService;
+use crate::services::jobs::JobRegistry;
 use crate::services::notifications::TelegramNotifier;
 use crate::services::password_reset::PasswordResetService;
 use crate::services::release_schedule::ReleaseScheduleService;
@@ -81,6 +82,8 @@ pub struct AppState {
     pub email: EmailService,
     pub password_reset: PasswordResetService,
     pub metrics_handle: MetricsHandle,
+    /// Postgres-backed registry of admin background jobs (`/api/v1/jobs/{id}`).
+    pub jobs: JobRegistry,
 }
 
 impl AppState {
@@ -162,6 +165,7 @@ impl AppState {
             app_base_url.to_string(),
         );
         let metrics_handle = crate::metrics::init_metrics();
+        let jobs = JobRegistry::new(db.clone());
         Ok(Self {
             db,
             http_client,
@@ -186,6 +190,7 @@ impl AppState {
             email,
             password_reset,
             metrics_handle,
+            jobs,
         })
     }
 }

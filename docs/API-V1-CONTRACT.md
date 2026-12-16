@@ -621,7 +621,7 @@ fields.q`).
 ```json
 {"items": [{"provider": "manual", "external_id": "manga-adm", "title": "Admin Manga",
             "media_type": "manga", "chapters": 12, "chapters_manual": true,
-            "source_label": "manual", "bindings": [{"source": "mangadex", "source_id": "…"}]}]}
+            "source_label": "manual", "bindings": [{"source": "kakao", "source_id": "…"}]}]}
 ```
 
 ## `POST /api/v1/admin/chapters/manual`
@@ -637,9 +637,13 @@ fields.q`).
 ## `POST /api/v1/admin/chapters/bind`
 
 Тело: `{provider, external_id, source, source_id}`. `source` — известный
-источник (`mangadex`, …), `source_id` непустой; после привязки синхронно
-обогащает счёт глав из источника. `204`; `422 fields.source`/`fields.source_id`;
-`404`; `403`.
+источник из белого списка: `kakao`, `naver`, `kuaikan`, `mangaplus`, `syosetu`,
+`mh5`, `comicwalker`, `kakuyomu`, `alphapolis`, `bilibili`, `daum`, `qidian`,
+`ridibooks`, `mangaup`, `tappytoon`, `webtoons`, `acqq`, `comici`,
+`naverwebtoon`, `wuxiaworld`, `bomtoon`, `toomics`, `manmanapp`, `sundaywebry`,
+`yanmaga`, `jinjiang`, `manta`, `kanman`; `source_id` непустой; после привязки
+синхронно обогащает счёт глав из источника. `204`; `422
+fields.source`/`fields.source_id`; `404`; `403`.
 
 ## `POST /api/v1/admin/chapters/unbind`
 
@@ -651,10 +655,78 @@ fields.q`).
 Тело: `{provider, external_id}`. Синхронно пересчитывает счёт глав и
 официальные метаданные. `204`; `404`; `422`; `403`.
 
+## `POST /api/v1/admin/refresh-details`
+
+Запускает фоновое обновление метаданных медиа из провайдеров. Тело (все поля
+необязательны): `{media_type?, provider?, limit?}`.
+
+- `media_type` — ключ из 14, иначе `422 fields.media_type`; `provider` —
+  фильтр по `media_items.provider`; `limit` зажимается в `1..=500` (по
+  умолчанию 50). Строки с `provider='manual'` в выборку не попадают.
+- `202 {"job_id": "<uuid>", "total": 3}` — задача принята; `total` — число
+  строк в выборке (может быть 0).
+- `409 conflict` — такая задача уже выполняется в этом процессе (single-flight,
+  как в HTML-панели).
+- Фоновая задача идёт с паузой 1 с на запись; прогресс и итог смотрите через
+  `GET /api/v1/jobs/{job_id}`.
+- Ошибки: `400 invalid_json`, `401`, `403 forbidden`, `409 conflict`, `415`,
+  `422 fields.media_type`.
+
+## `POST /api/v1/admin/enrich-chapters`
+
+Запускает фоновое обогащение глав (MangaDex) для глав-совместимых тайтлов
+(`manga`, `manhwa`, `manhua`, `novel`, `other-comics`, `comic`). Тело
+необязательно: `{provider?, external_id?}`.
+
+- Пустое тело или оба поля пусты — все тайтлы без названных строк глав.
+- Заданы оба поля — один тайтл `provider`/`external_id`. Одно поле без другого —
+  `422` с `fields.provider`/`fields.external_id`.
+- `202 {"job_id": "<uuid>", "total": 1}`; `total: 0` — выборка пуста.
+- `409 conflict` — обогащение уже выполняется в этом процессе.
+- Пауза 500 мс на тайтл.
+- Ошибки: `400 invalid_json`, `401`, `403 forbidden`, `409 conflict`, `415`,
+  `422 fields`.
+
+## `GET /api/v1/jobs/{id}`
+
+Статус админ-джобы (`refresh-details` или `enrich-chapters`). Только
+`admin`/`moderator`, иначе `403 forbidden`. Запись лежит в Postgres
+(`admin_jobs`), поэтому опрос можно слать на любую реплику.
+
+```json
+{"id": "0c3b0f4e-…", "kind": "refresh_details", "state": "running",
+ "progress": {"processed": 1, "total": 3}}
+```
+
+- `kind`: `refresh_details` | `enrich_chapters`.
+- `state`: `running` | `done` | `failed`. Пока `running` — `result` и `error`
+  отсутствуют. Когда `done` — `progress.processed == progress.total` и есть
+  `result`:
+
+  ```json
+  // refresh_details
+  {"id": "…", "kind": "refresh_details", "state": "done",
+   "progress": {"processed": 3, "total": 3},
+   "result": {"refreshed": 3, "failed": 0}}
+
+  // enrich_chapters
+  {"id": "…", "kind": "enrich_chapters", "state": "done",
+   "progress": {"processed": 1, "total": 1},
+   "result": {"enriched": 12, "failed": 0}}
+  ```
+
+  `refreshed` — обновлённые `media_items`; `enriched` — число затронутых глав;
+  `failed` — элементы, где провайдер/БД вернули ошибку (джоба при этом
+  завершается `done`, а не `failed`).
+- `state: "failed"` — задача аварийно прервана (например, паника фоновой
+  задачи); в `error` текст причины.
+- Неизвестный UUID — `404 not_found`; не-UUID в пути — `400 invalid_path`.
+- Опрос раз в 1–2 с достаточен: прогресс обновляется после каждого элемента.
+- Ошибки: `400 invalid_path`, `401`, `403 forbidden`, `404 not_found`.
+
 ## Чего пока нет
 
-Админ-джобы (`refresh-details`, `enrich-chapters`, `jobs/{id}`), `additions`
-для игр, хостинг SPA-бандла.
+`additions` для игр, хостинг SPA-бандла.
 CSRF-токена нет (`SameSite=Lax` + только GET/login/logout/tracking).
 Сессия фиксированная, 30 дней, без продления. Rate limit считается в памяти
 процесса, то есть умножается на число реплик.

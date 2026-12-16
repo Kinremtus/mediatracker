@@ -14,6 +14,7 @@ pub mod chapters;
 mod dto;
 pub mod episodes;
 mod error;
+pub mod jobs;
 pub mod media_card;
 pub(crate) mod rate_limit;
 pub mod search;

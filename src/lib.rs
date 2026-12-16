@@ -255,6 +255,9 @@ pub fn build_router(state: AppState, limiters: RouterLimiters) -> Router {
             "/admin/chapters/refresh",
             post(api::admin::refresh_chapters),
         )
+        .route("/admin/refresh-details", post(api::admin::refresh_details))
+        .route("/admin/enrich-chapters", post(api::admin::enrich_chapters))
+        .route("/jobs/{id}", get(api::jobs::get_job))
         .route("/stats", get(api::stats::stats))
         .route(
             "/settings",

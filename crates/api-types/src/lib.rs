@@ -748,3 +748,74 @@ pub struct AdminUnbindRequest {
     pub external_id: String,
     pub source: String,
 }
+
+/// `POST /api/v1/admin/refresh-details` body.
+///
+/// Every field is optional. `limit` is clamped to `1..=500` (default 50), the
+/// same rule the HTML form applies.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminRefreshDetailsRequest {
+    #[serde(default)]
+    pub media_type: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub limit: Option<i64>,
+}
+
+/// `POST /api/v1/admin/enrich-chapters` body.
+///
+/// Without fields the job enriches every chapter-capable title that has no
+/// titled chapter rows; `provider` and `external_id` together target one title.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminEnrichChaptersRequest {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub external_id: Option<String>,
+}
+
+/// `202` body of `POST /api/v1/admin/refresh-details` and
+/// `POST /api/v1/admin/enrich-chapters`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobAcceptedResponse {
+    pub job_id: Uuid,
+    pub total: i32,
+}
+
+/// Progress of a running admin job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobProgressDto {
+    pub processed: i32,
+    pub total: i32,
+}
+
+/// Kind-specific counters of a finished admin job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobResultDto {
+    /// `refresh_details`: media items updated from their provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshed: Option<i32>,
+    /// `enrich_chapters`: chapters enriched across the selected titles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enriched: Option<i32>,
+    /// Items whose provider call or DB update failed.
+    pub failed: i32,
+}
+
+/// `GET /api/v1/jobs/{id}` body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobResponse {
+    pub id: Uuid,
+    /// `refresh_details` or `enrich_chapters`.
+    pub kind: String,
+    /// `running`, `done` or `failed`.
+    pub state: String,
+    pub progress: JobProgressDto,
+    /// Present when `state == "done"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<JobResultDto>,
+    /// Present when `state == "failed"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}

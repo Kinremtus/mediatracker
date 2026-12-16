@@ -13,8 +13,9 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mediatracker_api_types::{
-    AdminBindRequest, AdminBindingDto, AdminItemDto, AdminItemRequest, AdminItemsResponse,
-    AdminManualChaptersRequest, AdminUnbindRequest, ApiError, codes,
+    AdminBindRequest, AdminBindingDto, AdminEnrichChaptersRequest, AdminItemDto, AdminItemRequest,
+    AdminItemsResponse, AdminManualChaptersRequest, AdminRefreshDetailsRequest, AdminUnbindRequest,
+    ApiError, JobAcceptedResponse, codes,
 };
 use serde::Deserialize;
 
@@ -282,6 +283,128 @@ pub async fn refresh_chapters(
     );
 
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /api/v1/admin/refresh-details`: start the background metadata refresh
+/// for media rows matching the optional filters (`provider <> 'manual'`).
+pub async fn refresh_details(
+    user: CurrentUser,
+    State(state): State<AppState>,
+    payload: Result<Json<AdminRefreshDetailsRequest>, JsonRejection>,
+) -> Response {
+    if !crate::routes::admin::require_admin(&user) {
+        return forbidden();
+    }
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return error::json_rejection(rejection),
+    };
+    let media_type = request
+        .media_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let provider = request
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut fields = BTreeMap::new();
+    if let Some(media_type) = media_type
+        && !crate::routes::tracking::manual_media_types().contains(&media_type)
+    {
+        fields.insert(
+            "media_type".to_string(),
+            "Unknown media type key".to_string(),
+        );
+    }
+    if !fields.is_empty() {
+        return validation(fields);
+    }
+    let limit = request.limit.unwrap_or(50).clamp(1, 500);
+
+    match crate::services::jobs::start_refresh_details(&state, media_type, provider, limit).await {
+        Ok(started) => accepted(started),
+        Err(crate::services::jobs::StartJobError::AlreadyRunning) => {
+            already_running("A refresh-details job is already running")
+        }
+        Err(crate::services::jobs::StartJobError::Database(e)) => {
+            error::internal("api admin: start refresh-details", e)
+        }
+    }
+}
+
+/// `POST /api/v1/admin/enrich-chapters`: start the background chapter
+/// enrichment for all chapter-capable titles or one `provider`/`external_id`.
+pub async fn enrich_chapters(
+    user: CurrentUser,
+    State(state): State<AppState>,
+    payload: Result<Json<AdminEnrichChaptersRequest>, JsonRejection>,
+) -> Response {
+    if !crate::routes::admin::require_admin(&user) {
+        return forbidden();
+    }
+    let Json(request) = match payload {
+        Ok(payload) => payload,
+        Err(rejection) => return error::json_rejection(rejection),
+    };
+    let provider = request
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let external_id = request
+        .external_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut fields = BTreeMap::new();
+    match (provider, external_id) {
+        (Some(_), None) => {
+            fields.insert(
+                "external_id".to_string(),
+                "Required together with provider".to_string(),
+            );
+        }
+        (None, Some(_)) => {
+            fields.insert(
+                "provider".to_string(),
+                "Required together with external_id".to_string(),
+            );
+        }
+        _ => {}
+    }
+    if !fields.is_empty() {
+        return validation(fields);
+    }
+
+    match crate::services::jobs::start_enrich_chapters(&state, provider, external_id).await {
+        Ok(started) => accepted(started),
+        Err(crate::services::jobs::StartJobError::AlreadyRunning) => {
+            already_running("An enrich-chapters job is already running")
+        }
+        Err(crate::services::jobs::StartJobError::Database(e)) => {
+            error::internal("api admin: start enrich-chapters", e)
+        }
+    }
+}
+
+fn accepted(started: crate::services::jobs::StartedJob) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(JobAcceptedResponse {
+            job_id: started.job_id,
+            total: started.total,
+        }),
+    )
+        .into_response()
+}
+
+fn already_running(message: &str) -> Response {
+    error::response(
+        StatusCode::CONFLICT,
+        ApiError::new(codes::CONFLICT, message),
+    )
 }
 
 fn item_dto(item: &crate::routes::admin::AdminChapterItem) -> AdminItemDto {

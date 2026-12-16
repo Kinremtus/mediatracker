@@ -23,10 +23,10 @@ use mediatracker::services::auth::hash_token;
 use mediatracker::{RouterLimiters, build_router};
 use mediatracker_api_types::{
     AdminItemsResponse, ApiErrorResponse, BootstrapResponse, CalendarResponse,
-    ChapterToggleResponse, ChaptersResponse, EpisodeToggleResponse, EpisodesResponse, LoginRequest,
-    SeasonEpisodesResponse, SeasonToggleResponse, SettingsResponse, StatsResponse,
-    TelegramTestResponse, TmdbEpisodeToggleResponse, TrackingItemDto, TrackingListResponse,
-    UserResponse, codes,
+    ChapterToggleResponse, ChaptersResponse, EpisodeToggleResponse, EpisodesResponse,
+    JobAcceptedResponse, JobResponse, JobResultDto, LoginRequest, SeasonEpisodesResponse,
+    SeasonToggleResponse, SettingsResponse, StatsResponse, TelegramTestResponse,
+    TmdbEpisodeToggleResponse, TrackingItemDto, TrackingListResponse, UserResponse, codes,
 };
 use serde::de::DeserializeOwned;
 use tower::ServiceExt;
@@ -554,6 +554,9 @@ async fn every_protected_api_endpoint_answers_401_without_a_redirect() {
             .uri("/api/v1/auth/logout")
             .body(Body::empty())
             .expect("build a logout request"),
+        post_json("/api/v1/admin/refresh-details", &serde_json::json!({})),
+        post_json("/api/v1/admin/enrich-chapters", &serde_json::json!({})),
+        get("/api/v1/jobs/00000000-0000-4000-8000-000000000000"),
     ];
 
     for request in requests {
@@ -2942,4 +2945,257 @@ async fn admin_items_search_and_chapter_actions() {
             .fields
             .is_some_and(|fields| fields.contains_key("q"))
     );
+}
+
+#[tokio::test]
+async fn admin_job_endpoints_require_role_and_validate_input() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "job-plain").await;
+    seed_session(&ctx, user_id, TOKEN).await;
+    let app = router(&ctx);
+
+    let refresh = send(
+        &app,
+        with_cookie(
+            post_json("/api/v1/admin/refresh-details", &serde_json::json!({})),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(refresh.status, StatusCode::FORBIDDEN);
+    assert_eq!(refresh.error().error.code, codes::FORBIDDEN);
+
+    let enrich = send(
+        &app,
+        with_cookie(
+            post_json("/api/v1/admin/enrich-chapters", &serde_json::json!({})),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(enrich.status, StatusCode::FORBIDDEN);
+
+    let job = send(
+        &app,
+        get_with_cookie(&format!("/api/v1/jobs/{}", Uuid::new_v4()), TOKEN),
+    )
+    .await;
+    assert_eq!(job.status, StatusCode::FORBIDDEN);
+    assert_eq!(job.error().error.code, codes::FORBIDDEN);
+
+    // Promote the same session and re-check validation and unknown ids.
+    promote_admin(&ctx, user_id).await;
+    let bad_media_type = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/refresh-details",
+                &serde_json::json!({"media_type": "unknown"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(bad_media_type.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        bad_media_type
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("media_type"))
+    );
+
+    let enrich_provider_only = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/enrich-chapters",
+                &serde_json::json!({"provider": "mv"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(
+        enrich_provider_only.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(
+        enrich_provider_only
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("external_id"))
+    );
+
+    let enrich_external_only = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/enrich-chapters",
+                &serde_json::json!({"external_id": "1"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(
+        enrich_external_only.status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(
+        enrich_external_only
+            .error()
+            .error
+            .fields
+            .is_some_and(|fields| fields.contains_key("provider"))
+    );
+
+    let invalid_id = send(&app, get_with_cookie("/api/v1/jobs/not-a-uuid", TOKEN)).await;
+    assert_eq!(invalid_id.status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid_id.error().error.code, codes::INVALID_PATH);
+
+    let unknown = send(
+        &app,
+        get_with_cookie(&format!("/api/v1/jobs/{}", Uuid::new_v4()), TOKEN),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    assert_eq!(unknown.error().error.code, codes::NOT_FOUND);
+}
+
+async fn wait_for_job(app: &Router, job_id: Uuid) -> JobResponse {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let reply = send(
+            app,
+            get_with_cookie(&format!("/api/v1/jobs/{job_id}"), TOKEN),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        let job: JobResponse = reply.json();
+        if job.state != "running" {
+            return job;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "job {job_id} did not finish in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn admin_jobs_start_poll_progress_and_report_results() {
+    let ctx = common::TestContext::new().await;
+    let user_id = seed_user(&ctx, "admin-jobs").await;
+    promote_admin(&ctx, user_id).await;
+    seed_session(&ctx, user_id, TOKEN).await;
+
+    // Three rows with an unknown provider fail fast without a network call;
+    // the per-item 1s pause keeps the job running long enough to observe the
+    // single-flight conflict and the `running` state.
+    for (idx, external_id) in ["job-item-1", "job-item-2", "job-item-3"]
+        .iter()
+        .enumerate()
+    {
+        seed_media(
+            &ctx,
+            "unknown-provider",
+            external_id,
+            "anime",
+            &format!("Job Item {}", idx + 1),
+            Some(12),
+        )
+        .await;
+    }
+    let app = router(&ctx);
+
+    let first = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/refresh-details",
+                &serde_json::json!({"media_type": "anime", "provider": "unknown-provider", "limit": 999}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::ACCEPTED);
+    let accepted: JobAcceptedResponse = first.json();
+    assert_eq!(accepted.total, 3);
+
+    // A second start of the same kind while it runs is a 409 conflict.
+    let conflict = send(
+        &app,
+        with_cookie(
+            post_json(
+                "/api/v1/admin/refresh-details",
+                &serde_json::json!({"provider": "unknown-provider"}),
+            ),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    assert_eq!(conflict.error().error.code, codes::CONFLICT);
+
+    let running = send(
+        &app,
+        get_with_cookie(&format!("/api/v1/jobs/{}", accepted.job_id), TOKEN),
+    )
+    .await;
+    assert_eq!(running.status, StatusCode::OK);
+    let running: JobResponse = running.json();
+    assert_eq!(running.id, accepted.job_id);
+    assert_eq!(running.kind, "refresh_details");
+    assert_eq!(running.state, "running");
+    assert_eq!(running.progress.total, 3);
+    assert!(running.result.is_none());
+    assert!(running.error.is_none());
+
+    let done = wait_for_job(&app, accepted.job_id).await;
+    assert_eq!(done.id, accepted.job_id);
+    assert_eq!(done.kind, "refresh_details");
+    assert_eq!(done.state, "done");
+    assert_eq!(done.progress.processed, 3);
+    assert_eq!(done.progress.total, 3);
+    assert_eq!(
+        done.result,
+        Some(JobResultDto {
+            refreshed: Some(0),
+            enriched: None,
+            failed: 3,
+        })
+    );
+    assert!(done.error.is_none());
+
+    // enrich-chapters: the three seeded rows are anime, so the chapter
+    // selection is empty and the job still completes cleanly.
+    let enrich = send(
+        &app,
+        with_cookie(
+            post_json("/api/v1/admin/enrich-chapters", &serde_json::json!({})),
+            TOKEN,
+        ),
+    )
+    .await;
+    assert_eq!(enrich.status, StatusCode::ACCEPTED);
+    let accepted_enrich: JobAcceptedResponse = enrich.json();
+    assert_eq!(accepted_enrich.total, 0);
+    let done_enrich = wait_for_job(&app, accepted_enrich.job_id).await;
+    assert_eq!(done_enrich.id, accepted_enrich.job_id);
+    assert_eq!(done_enrich.kind, "enrich_chapters");
+    assert_eq!(done_enrich.state, "done");
+    assert_eq!(done_enrich.progress.processed, 0);
+    assert_eq!(
+        done_enrich.result,
+        Some(JobResultDto {
+            refreshed: None,
+            enriched: Some(0),
+            failed: 0,
+        })
+    );
+    assert!(done_enrich.error.is_none());
 }
